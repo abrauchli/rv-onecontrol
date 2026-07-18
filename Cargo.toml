@@ -1,0 +1,20 @@
+[package]
+name = "rv-onecontrol"
+version = "0.1.0"
+edition = "2021"
+description = "Reverse-engineered client for the Lippert OneControl / MyRV WiFi gateway (TCP port 6969)"
+license = "MIT"
+repository = "https://github.com/abrauchli/rv-onecontrol"
+readme = "README.md"
+keywords = ["rv", "onecontrol", "lippert", "myrv", "canbus"]
+categories = ["command-line-utilities", "network-programming"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name = "onecontrol"
+path = "src/bin/onecontrol.rs"
+
+[profile.release]
+strip = true
