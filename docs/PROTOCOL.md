@@ -110,13 +110,87 @@ above is the parameterization used in `crc.rs`. Equivalent to CRC-8/Maxim with
 the header folded into the init.) All eight CRCs are asserted in
 `tests/protocol.rs`.
 
+## Device enumeration & object model
+
+**Does the app get human-readable device names? No — not over the local bus.**
+It enumerates the coach by **module part number** and by a **1-byte object id**,
+and applies friendly labels client-side (or from the cloud API).
+
+### Part-number inventory (`4408` GW→PHONE)
+
+The gateway reports each installed module as an ASCII **Lippert part number**:
+
+```
+44 08 <handle> <handle> "5G21447-B" 01 <crc>
+                        └── ASCII ──┘
+```
+
+Part numbers seen in the reference capture: `5G20205-H`, `5G21377-D`,
+`5G21246-B`, `5G22895-E`, `5G17727-H`, `5G17723-J`, `5G21447-B`. The phone also
+registers itself, as the string `Pixel 7`. A separate text field exists
+(`4308 … 879c`) carrying a fixed-width label, but it was **blank/spaces** here —
+so functional names like "Grey Tank" or "Water Pump" are **not** transmitted;
+the app maps part numbers / object ids to labels itself.
+
+### Cloud is optional
+
+The app issued 36 DNS lookups for `oc-api-p01.lci1.com` but **never opened a TCP
+connection to it** (the only TCP SYNs were to the gateway `:6969` and a DoT
+resolver). No internet was reachable through the coach AP, and everything —
+enumeration, status, control — worked purely locally. So the cloud API is not
+required for local control.
+
+### Object ids are shared between commands and status
+
+The same 1-byte id used to *command* a device (`44 01 … <id> …`) is the key the
+gateway uses to *report* it. Status reports look like `<op> 03 <id> <value…>
+<crc>`:
+
+| opcode | meaning (inferred)        | example                              |
+|--------|---------------------------|--------------------------------------|
+| `0501` | level (0–100 %) / on-off  | `05 01 03 27 64 <crc>` → obj `0x27` = `0x64` = **100 %** |
+| `c304` | presence/status flag      | `c3 04 01 <id> 40 01 <crc>` (~35 objects) |
+| `4301` | presence/status flag      | `43 01 03 <id> 01 <crc>` |
+| `4305` | analog reading            | `43 05 03 3d 05 0d 15 33 02 <crc>` (`0x0d` = 13 → battery volts) |
+
+Decoded from the reference capture (matches the coach's real state):
+
+| object id | reads              | is                       |
+|-----------|--------------------|--------------------------|
+| `0x27`    | `0501` → `0x64` (100 %) | a **full** tank (grey or black 2) |
+| `0x60`    | `0501` → `0x64` (100 %) | a **full** tank (grey or black 2) |
+| `0x67`    | `0501` → `0x01` when on | light channel (command id) |
+| `0x70`    | `0501` → `0x01` when on | light channel (command id) |
+| `0x4d`    | `0501` → `0x01`         | water heater (command id)|
+| `0xd4`    | `0501` → `0x01` when on | water pump (command id)  |
+| `0x3d`    | `4305` → `…0d…` (13 V)   | battery / DC source      |
+
+**Tank level is a percentage, `0x00`–`0x64` (0–100 %).** Both full tanks read
+exactly `0x64`. The coarse stepping seen in the app is the *sender's*
+resolution, not the wire format: a 3-segment tank (fresh water / grey / black
+waste) reports `0 / 33 / 66 / 100`, and a finer sender like the fuel gauge
+(~9 segments) reports `0 / 11 / 22 / … / 100`. Either way "full" is `0x64` and
+"empty" is `0x00`.
+
+**The `0` readings (empty fresh / fuel / black tanks) do not survive a naive
+decode**, precisely because the level byte is then `0x00` — the frame delimiter.
+`05 01 03 <id> 00 …` gets fragmented by a plain split-on-`0x00`. The stream
+re-syncs at the next delimiter (which is why commands far downstream still
+decode), but a correct decoder must handle a `0x00` *value* — the protocol
+either escapes it or the reader must be delimiter-aware per field. This is the
+concrete case behind the `frame` module's escaping caveat, and it is the main
+thing to solve before tank telemetry can be read reliably.
+
 ## Not yet decoded
 
-- Telemetry/status frames (tank levels, on/off state feedback, battery, etc.).
+- Exact scaling of the battery/analog readings (`4305`) — `0x0d` = 13 V integer
+  is visible; the fractional part / units need a couple more reference points.
+- Mapping object ids ↔ part numbers ↔ friendly labels (needs the app's own
+  table or the cloud API response).
 - Dimming levels for lights (only full on/off captured).
+- Reliable read of `0x00`-valued sensors (empty tanks) — see above.
 - Other devices: awnings, slides, jacks, HVAC, temperatures.
 - Whether `80 d6` is stable or per-session (the single biggest open question).
-- Any payload `0x00` escaping scheme.
 
 ## Reproducing the analysis
 
