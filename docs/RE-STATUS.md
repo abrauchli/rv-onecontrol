@@ -76,6 +76,23 @@ is a `0x00`-in-payload framing detail (see Open questions).
   verbatim in `protocol::KEEPALIVE_FRAMES`. Purpose (subscribe vs heartbeat)
   assumed, not proven.
 
+## Major update: the official app is a readable spec (2026-07-18)
+
+Pulled OneControl 6.6.2 (`com.lci1.one`) off the phone via adb and statically
+analyzed it — see `APP-INTERNALS.md`. It's a **.NET MAUI** app; the protocol is
+**IDS-CAN bridged to TCP, "MyRvLink"** (`OneControl.Direct.MyRvLink.dll`,
+`IDS.Core.IDS_CAN.dll`). This **answers the enumeration question**: devices are a
+structured **Device Table**; each record has `CanFunctionName` (a friendly-label
+enum: `GREY_WATER_TANK`, `WATER_PUMP`, `ELECTRIC_WATER_HEATER`, `DIMMABLE_LIGHT`,
+`BATTERY_VOLTAGE`, …), `CanSoftwarePartNumber` (the `5G…` string), `CanCircuitId`
+(our command `<id>`), etc. Friendly names are the app localizing that enum, not
+free text on the wire. The C# also confirms our command frame and shows CRC-32 is
+used for a *different* (block/firmware) message class than our CRC-8 commands.
+
+**This changes strategy**: decompiling the assemblies beats black-box capture
+work for the remaining unknowns. No `dotnet`/`mono`/`ilspy` on this box, so only
+metadata/string extraction was done here; full decompile is the next step.
+
 ## Open questions / blockers (priority order)
 
 1. **`0x00`-valued payloads / escaping.** The empty tanks (level `0x00`) collide
@@ -97,6 +114,14 @@ is a `0x00`-in-payload framing detail (see Open questions).
 
 ## Next steps to unblock
 
+- [ ] **Decompile the app assemblies** (highest value now). On a box with the
+      .NET SDK: run `analysis/extract_dlls.py` on
+      `libassemblies.arm64-v8a.blob.so`, then `ilspycmd`/dnSpyEx on
+      `OneControl.Direct.MyRvLink.dll` + `IDS.Core.IDS_CAN[.Descriptors].dll`.
+      Extract: the `FunctionName`/`CanDeviceType` enum values (id→label map), the
+      device-table record byte layout (`*Index` constants), the command builder
+      (confirms the frame, reveals dimming + other device commands), the CRC
+      params, and the `80 d6` handle logic (settles Open question #2).
 - [ ] Capture a `monitor` session with a tank sitting at **33 % or 66 %**
       (non-zero, non-full). Confirms the percentage model and, crucially, shows
       how a mid-range `0x00`-free value looks vs. how `0`/embedded-zero is

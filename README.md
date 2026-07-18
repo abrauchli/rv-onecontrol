@@ -136,8 +136,11 @@ gear you can't see.
 ## Reverse-engineering status
 
 `docs/PROTOCOL.md` is the reference spec; `docs/RE-STATUS.md` is the living
-handoff — what's confirmed, what's still open, and the next captures to grab to
-unblock status/telemetry decoding. Start there when resuming this work.
+handoff — what's confirmed, what's still open, and the next steps to unblock
+status/telemetry decoding. `docs/APP-INTERNALS.md` covers what the official app
+revealed: the protocol is **IDS-CAN / MyRvLink**, and devices are enumerated as
+a structured table keyed by a `FunctionName` enum (the friendly-label source).
+Start with `RE-STATUS.md` when resuming this work.
 
 ## Prior art
 
