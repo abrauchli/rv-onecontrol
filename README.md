@@ -133,6 +133,12 @@ but not parsed.
 ids). Test with a harmless load (a light) first, and never actuate motorized
 gear you can't see.
 
+## Reverse-engineering status
+
+`docs/PROTOCOL.md` is the reference spec; `docs/RE-STATUS.md` is the living
+handoff — what's confirmed, what's still open, and the next captures to grab to
+unblock status/telemetry decoding. Start there when resuming this work.
+
 ## Prior art
 
 - [rperciaccante/HomeAssistant_OneControl_Discovery](https://github.com/rperciaccante/HomeAssistant_OneControl_Discovery)
