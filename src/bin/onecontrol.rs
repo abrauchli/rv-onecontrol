@@ -87,11 +87,22 @@ enum OnOff {
     Off,
 }
 
+/// The gateway serves a single client at a time; a connected app blocks us.
+const SINGLE_CLIENT_NOTE: &str = "note:  the gateway serves one client at a time. If the OneControl app is\n       open on a phone/tablet (or another session is connected), close it and retry.";
+
 fn main() -> ExitCode {
     match Cli::parse().run() {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::ConnectionReset
+            ) {
+                eprintln!("{SINGLE_CLIENT_NOTE}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -325,6 +336,7 @@ fn discover_gateway(fix: bool) -> Option<String> {
         );
         eprintln!("       (or `onecontrol discover --fix` to add the temporary route for you.)");
     }
+    eprintln!("{SINGLE_CLIENT_NOTE}");
     None
 }
 

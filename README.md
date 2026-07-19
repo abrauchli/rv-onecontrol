@@ -103,6 +103,11 @@ onecontrol discover --fix                      # adds the route (sudo), re-probe
 
 Needs `nmcli`/`ip` (NetworkManager) for the WiFi and subnet bits.
 
+> **One client at a time.** The gateway serves a single connection — if the
+> OneControl app is open on a phone/tablet (or another session is connected), it
+> won't answer, and `discover`/`status` will fail to connect. Close the app and
+> retry. The gateway does accept a fresh connection once the previous one drops.
+
 ### Read status
 
 ```sh
