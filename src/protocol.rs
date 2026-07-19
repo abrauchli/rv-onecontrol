@@ -107,3 +107,23 @@ pub fn set_state_payload(table_id: u8, device: Device, on: bool) -> Vec<u8> {
 pub fn set_state_wire(device: Device, on: bool) -> Vec<u8> {
     cobs::encode(&set_state_payload(DEFAULT_DEVICE_TABLE_ID, device, on))
 }
+
+/// The connect/subscribe payloads the official app sends right after opening the
+/// TCP connection. The gateway streams the **device table** (id → part number /
+/// function) in response to these; a bare listening socket never gets it.
+///
+/// **Capture-specific / experimental:** these were lifted verbatim from a
+/// session with one coach and embed that gateway's identity bytes, so they're
+/// only expected to work on that same gateway. This is a stepping stone toward
+/// a proper handshake, not a general solution.
+pub const SUBSCRIBE_PAYLOADS: &[&[u8]] = &[
+    &[0x01, 0x06, 0x35, 0x00],
+    &[
+        0x08, 0x00, 0x35, 0x00, 0x1c, 0x46, 0xe3, 0x34, 0x40, 0x75, 0x47,
+    ],
+    &[
+        0x08, 0x02, 0x35, 0x00, 0x2e, 0x35, 0x16, 0x00, 0x02, 0x00, 0x00,
+    ],
+    &[0x04, 0x01, 0x35, 0x00, 0x00, 0x00, 0x00],
+    &[0x00, 0x03, 0x35],
+];

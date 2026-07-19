@@ -68,6 +68,10 @@ enum Command {
         /// Dump raw undecoded bytes instead (captures the device table too).
         #[arg(long)]
         raw: bool,
+        /// Send the app's subscribe handshake first (experimental; may make the
+        /// gateway stream the device table). Best paired with --raw.
+        #[arg(long)]
+        subscribe: bool,
     },
 }
 
@@ -138,8 +142,15 @@ impl Cli {
                 self.connect()?.send_payload(&payload)?;
                 Ok(ExitCode::SUCCESS)
             }
-            Command::Monitor { secs, raw } => {
+            Command::Monitor {
+                secs,
+                raw,
+                subscribe,
+            } => {
                 let mut c = self.connect()?;
+                if *subscribe {
+                    c.subscribe()?;
+                }
                 let dur = Duration::from_secs(*secs);
                 if *raw {
                     c.read_raw_for(dur, |b| println!("{}", hex(b)))?;

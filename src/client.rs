@@ -36,6 +36,16 @@ impl Client {
         self.send_wire(&cobs::encode(payload))
     }
 
+    /// Send the app's connect/subscribe handshake (see
+    /// [`protocol::SUBSCRIBE_PAYLOADS`]) to make the gateway stream the device
+    /// table. Experimental / capture-specific.
+    pub fn subscribe(&mut self) -> io::Result<()> {
+        for p in protocol::SUBSCRIBE_PAYLOADS {
+            self.send_payload(p)?;
+        }
+        Ok(())
+    }
+
     /// Set a device on or off (default device table id).
     pub fn set_state(&mut self, device: Device, on: bool) -> io::Result<()> {
         self.send_wire(&protocol::set_state_wire(device, on))
