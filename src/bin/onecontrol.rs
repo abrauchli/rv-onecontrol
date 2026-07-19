@@ -1,21 +1,23 @@
 use std::collections::BTreeMap;
+use std::io;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
-use rv_onecontrol::client::{Client, DEFAULT_ADDR};
+use rv_onecontrol::client::Client;
 use rv_onecontrol::protocol::{self, device_by_name};
 use rv_onecontrol::status::{self, Registry, Sample};
+use rv_onecontrol::{discover, discover::PORT};
 
 /// Control and read a Lippert OneControl / MyRvLink gateway over its local
 /// WiFi (TCP 6969). Join the coach's `MyRV_*` network first.
 #[derive(Parser)]
 #[command(name = "onecontrol", version, about)]
 struct Cli {
-    /// Gateway address (host:port).
-    #[arg(long, default_value = DEFAULT_ADDR, global = true)]
-    addr: String,
+    /// Gateway address (host[:port]). Omit to auto-discover on the network.
+    #[arg(long, global = true)]
+    addr: Option<String>,
 
     #[command(subcommand)]
     cmd: Command,
@@ -25,7 +27,6 @@ struct Cli {
 enum Command {
     /// Show a snapshot of tanks, battery and switches.
     Status {
-        /// Seconds to listen before printing (longer = more complete).
         #[arg(long, default_value_t = 4)]
         secs: u64,
         /// Label a device id, repeatable: --name 0x46=Fuel
@@ -43,6 +44,13 @@ enum Command {
     On { name: String },
     /// Turn a device off.
     Off { name: String },
+    /// Find the OneControl gateway on the current network.
+    Discover,
+    /// List MyRV WiFi networks, or connect to one: `wifi connect <ssid>`.
+    Wifi {
+        #[command(subcommand)]
+        action: Option<WifiAction>,
+    },
     /// Print the frame(s) that would be sent, without connecting.
     Dump { name: String, state: OnOff },
     /// COBS-frame and send a raw MyRvLink payload given as hex.
@@ -52,6 +60,12 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         secs: u64,
     },
+}
+
+#[derive(Subcommand)]
+enum WifiAction {
+    /// Connect to a WiFi network by SSID.
+    Connect { ssid: String },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -71,10 +85,20 @@ fn main() -> ExitCode {
 }
 
 impl Cli {
-    fn run(&self) -> std::io::Result<ExitCode> {
+    fn run(&self) -> io::Result<ExitCode> {
         match &self.cmd {
             Command::On { name } => self.set(name, true),
             Command::Off { name } => self.set(name, false),
+            Command::Status { secs, names } => self.snapshot(*secs, names, false),
+            Command::List { secs, names } => self.snapshot(*secs, names, true),
+            Command::Discover => {
+                match discover_gateway() {
+                    Some(addr) => println!("\nUse it:  onecontrol --addr {addr} status"),
+                    None => return Ok(ExitCode::FAILURE),
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::Wifi { action } => wifi(action),
             Command::Dump { name, state } => {
                 let on = matches!(state, OnOff::On);
                 let Some(devices) = device_by_name(name) else {
@@ -93,25 +117,41 @@ impl Cli {
             }
             Command::Raw { hex: h } => {
                 let payload = parse_hex(h)?;
-                Client::connect(&self.addr)?.send_payload(&payload)?;
+                self.connect()?.send_payload(&payload)?;
                 Ok(ExitCode::SUCCESS)
             }
             Command::Monitor { secs } => {
-                let mut c = Client::connect(&self.addr)?;
+                let mut c = self.connect()?;
                 c.read_payloads_for(Duration::from_secs(*secs), |p| println!("{}", hex(p)))?;
                 Ok(ExitCode::SUCCESS)
             }
-            Command::Status { secs, names } => self.snapshot(*secs, names, false),
-            Command::List { secs, names } => self.snapshot(*secs, names, true),
         }
     }
 
-    fn set(&self, name: &str, on: bool) -> std::io::Result<ExitCode> {
+    /// Resolve the gateway address: explicit `--addr`, or auto-discovery.
+    fn addr(&self) -> io::Result<String> {
+        if let Some(a) = &self.addr {
+            return Ok(if a.contains(':') {
+                a.clone()
+            } else {
+                format!("{a}:{PORT}")
+            });
+        }
+        discover_gateway().ok_or_else(|| {
+            io::Error::other("could not find a gateway; run `onecontrol discover` for details")
+        })
+    }
+
+    fn connect(&self) -> io::Result<Client> {
+        Client::connect(self.addr()?)
+    }
+
+    fn set(&self, name: &str, on: bool) -> io::Result<ExitCode> {
         let Some(devices) = device_by_name(name) else {
             eprintln!("unknown device '{name}' (try: lights, pump, heater, or 0xNN)");
             return Ok(ExitCode::FAILURE);
         };
-        let mut c = Client::connect(&self.addr)?;
+        let mut c = self.connect()?;
         for d in devices {
             c.set_state(d, on)?;
             println!("{} -> {}", d.name, if on { "ON" } else { "OFF" });
@@ -119,7 +159,7 @@ impl Cli {
         Ok(ExitCode::SUCCESS)
     }
 
-    fn snapshot(&self, secs: u64, names: &[String], list: bool) -> std::io::Result<ExitCode> {
+    fn snapshot(&self, secs: u64, names: &[String], list: bool) -> io::Result<ExitCode> {
         let mut reg = Registry::default();
         for spec in names {
             if let Some((id, label)) = parse_name_spec(spec) {
@@ -129,9 +169,10 @@ impl Cli {
             }
         }
 
-        eprintln!("listening on {} for {secs}s…", self.addr);
+        let addr = self.addr()?;
+        eprintln!("listening on {addr} for {secs}s…");
         let mut latest: BTreeMap<u8, Sample> = BTreeMap::new();
-        let mut c = Client::connect(&self.addr)?;
+        let mut c = Client::connect(&addr)?;
         c.read_payloads_for(Duration::from_secs(secs), |p| {
             if let Some((id, s)) = status::parse(p) {
                 latest.insert(id, s);
@@ -139,7 +180,7 @@ impl Cli {
         })?;
 
         if latest.is_empty() {
-            println!("No device values seen. Is this the coach's MyRV_* network?");
+            println!("No device values seen. Is this the coach's MyRV_* network? (try `onecontrol monitor`)");
             return Ok(ExitCode::SUCCESS);
         }
 
@@ -147,13 +188,102 @@ impl Cli {
             .into_iter()
             .map(|(id, s)| reg.resolve(id, s))
             .collect();
-
-        if list {
-            print!("{}", status::render_list(&readings));
-        } else {
-            print!("{}", status::render_status(&readings));
-        }
+        print!(
+            "{}",
+            if list {
+                status::render_list(&readings)
+            } else {
+                status::render_status(&readings)
+            }
+        );
         Ok(ExitCode::SUCCESS)
+    }
+}
+
+/// Diagnose the network and scan for the gateway. Prints progress to stderr;
+/// returns `host:port` if found.
+fn discover_gateway() -> Option<String> {
+    match discover::current_ssid() {
+        Some(ssid) if ssid.starts_with("MyRV") => eprintln!("WiFi:  \"{ssid}\" (MyRV network)"),
+        Some(ssid) => {
+            eprintln!("WiFi:  \"{ssid}\" — not a MyRV_ network.");
+            let nets = discover::list_myrv_ssids();
+            if !nets.is_empty() {
+                eprintln!("       MyRV networks in range: {}", nets.join(", "));
+                eprintln!("       connect: onecontrol wifi connect \"{}\"", nets[0]);
+            }
+        }
+        None => eprintln!("WiFi:  (couldn't read SSID via nmcli)"),
+    }
+
+    let (ip, prefix, iface) = discover::local_ipv4()?;
+    let o = ip.octets();
+    let net = format!("{}.{}.{}", o[0], o[1], o[2]);
+    eprintln!("Local: {ip}/{prefix} on {iface}");
+    eprintln!(
+        "Scan:  {net}.0/24 + {} on port {PORT}…",
+        discover::CAPTURE_GATEWAY
+    );
+
+    let mut candidates = discover::subnet_hosts(ip);
+    candidates.push(discover::CAPTURE_GATEWAY);
+    let found = discover::scan(&candidates, Duration::from_millis(400));
+
+    if let Some(&gw) = found.first() {
+        eprintln!("Found: {gw}:{PORT}");
+        if found.len() > 1 {
+            let rest: Vec<_> = found[1..].iter().map(|a| a.to_string()).collect();
+            eprintln!("       (also responding: {})", rest.join(", "));
+        }
+        return Some(format!("{gw}:{PORT}"));
+    }
+
+    eprintln!("Found: nothing listening on {PORT} in {net}.0/24.");
+    let cap = discover::CAPTURE_GATEWAY.octets();
+    if let Some(router) = discover::default_gateway() {
+        let r = router.octets();
+        let router_reaches_capture_subnet = r[..3] == cap[..3];
+        if !router_reaches_capture_subnet {
+            eprintln!(
+                "Hint:  the gateway may be on another subnet (the capture used {}).",
+                discover::CAPTURE_GATEWAY
+            );
+            eprintln!("       your router is {router}; add a route and retry:");
+            eprintln!(
+                "         sudo ip route add {}.{}.{}.0/24 via {router}",
+                cap[0], cap[1], cap[2]
+            );
+            eprintln!(
+                "         onecontrol --addr {}:{PORT} status",
+                discover::CAPTURE_GATEWAY
+            );
+        }
+    } else {
+        eprintln!("Hint:  no default route — try `onecontrol monitor` or check DHCP.");
+    }
+    None
+}
+
+fn wifi(action: &Option<WifiAction>) -> io::Result<ExitCode> {
+    match action {
+        Some(WifiAction::Connect { ssid }) => {
+            discover::connect_ssid(ssid)?;
+            println!("connected to \"{ssid}\"");
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            let nets = discover::list_myrv_ssids();
+            if nets.is_empty() {
+                println!("No MyRV networks found in range.");
+            } else {
+                println!("MyRV networks in range:");
+                for n in nets {
+                    println!("  {n}");
+                }
+                println!("\nconnect: onecontrol wifi connect \"<ssid>\"");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -161,11 +291,11 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn parse_hex(s: &str) -> std::io::Result<Vec<u8>> {
+fn parse_hex(s: &str) -> io::Result<Vec<u8>> {
     let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     if !s.len().is_multiple_of(2) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
             "odd number of hex digits",
         ));
     }
@@ -173,7 +303,7 @@ fn parse_hex(s: &str) -> std::io::Result<Vec<u8>> {
         .step_by(2)
         .map(|i| {
             u8::from_str_radix(&s[i..i + 2], 16)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
         })
         .collect()
 }

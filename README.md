@@ -65,7 +65,32 @@ cargo build --release
 
 ## CLI usage
 
-Join the coach's `MyRV_*` WiFi first (default gateway `192.168.1.1:6969`).
+### Connect / discover
+
+The gateway's address isn't fixed across coaches, so commands **auto-discover**
+it when you omit `--addr`: they check your WiFi SSID, then TCP-scan the local
+`/24` for port 6969.
+
+```sh
+onecontrol discover           # diagnose + find the gateway
+onecontrol wifi               # list MyRV_* networks in range
+onecontrol wifi connect "MyRV_20218F1191800116"
+onecontrol status             # auto-discovers, then reads
+onecontrol --addr 192.168.0.42 status   # or pin it (port 6969 assumed)
+```
+
+`discover` output:
+```
+WiFi:  "MyRV_20218F1191800116" (MyRV network)
+Local: 192.168.0.102/24 on wlan0
+Scan:  192.168.0.0/24 + 192.168.1.1 on port 6969…
+Found: 192.168.0.42:6969
+```
+
+If nothing's found on your subnet, the gateway may be routed off-subnet (the
+reference coach put it on `192.168.1.1`, reached via the AP). `discover` prints
+the exact `ip route add … via <your-router>` to run in that case. Needs
+`nmcli`/`ip` (NetworkManager) for the WiFi and subnet bits.
 
 ### Read status
 
