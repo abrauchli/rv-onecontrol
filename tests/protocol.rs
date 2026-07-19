@@ -90,6 +90,12 @@ fn rgb_commands_match_the_leveler_rgb_capture() {
     let mut d = Decoder::new();
     let frames = d.push(&set_rgb_wire(0x2a, 0xa6, [0xa1, 0x5e, 0x00]));
     assert_eq!(hex(&frames[0]), "08812aa60001a15e0000000000");
+
+    // Off is mode 0x00 (the state the gateway reports for an off light live),
+    // not solid black.
+    let mut d = Decoder::new();
+    let frames = d.push(&rv_onecontrol::protocol::set_rgb_off_wire(0x2a, 0xa6));
+    assert_eq!(hex(&frames[0]), "08812aa6000000000000000000");
 }
 
 #[test]

@@ -64,6 +64,9 @@ pub const FLAG: u8 = 0x81;
 pub const DEFAULT_DEVICE_TABLE_ID: u8 = 0xD6;
 
 /// RGB light mode byte (first value byte of an RGB command / telemetry).
+/// Mode `0x00` is the light's off state (confirmed live: an off accent light
+/// reports `08 03 <id> 00 00 00 00 …`).
+pub const RGB_MODE_OFF: u8 = 0x00;
 pub const RGB_MODE_SOLID: u8 = 0x01;
 pub const RGB_MODE_RAINBOW: u8 = 0x08;
 
@@ -174,6 +177,13 @@ fn rgb_value(mode: u8, rgb: [u8; 3], trailing: [u8; 4]) -> [u8; 8] {
 /// Wire bytes to set an RGB light to a solid color.
 pub fn set_rgb_wire(bus: u8, device: u8, rgb: [u8; 3]) -> Vec<u8> {
     let value = rgb_value(RGB_MODE_SOLID, rgb, [0, 0, 0, 0]);
+    cobs::encode(&command_payload(FLAG, bus, device, &value))
+}
+
+/// Wire bytes to turn an RGB light off (mode `0x00`), the state the gateway
+/// itself reports for an off light.
+pub fn set_rgb_off_wire(bus: u8, device: u8) -> Vec<u8> {
+    let value = rgb_value(RGB_MODE_OFF, [0, 0, 0], [0, 0, 0, 0]);
     cobs::encode(&command_payload(FLAG, bus, device, &value))
 }
 

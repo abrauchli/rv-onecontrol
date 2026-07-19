@@ -251,33 +251,44 @@ impl Cli {
         Client::connect(self.addr()?)
     }
 
-    /// Observe the stream to resolve the command bus id and current colors,
-    /// honouring a `--bus` override and reporting clearly what happened. If the
-    /// gateway sent nothing, warn that the app is probably holding the session.
-    fn resolve_session(
+    /// Connect and get a session that's actually streaming to us, then resolve
+    /// the command bus id and current colors.
+    ///
+    /// The gateway serves one client at a time and its slot can linger from a
+    /// previous connection, so a fresh connect sometimes gets silence for a few
+    /// seconds. We retry until it's streaming (or `--bus` makes detection moot).
+    /// The bus itself isn't in the passive stream on this gateway, so it comes
+    /// from `--bus`, else the reference default; the post-command echo confirms
+    /// it (see [`Client::confirm`]).
+    fn connect_active(
         &self,
-        c: &mut Client,
-    ) -> io::Result<(u8, std::collections::BTreeMap<u8, [u8; 3]>)> {
+    ) -> io::Result<(Client, u8, std::collections::BTreeMap<u8, [u8; 3]>)> {
         let override_bus = self.bus.as_deref().and_then(parse_u8);
-        let (observed, colors, seen) = c.observe(Duration::from_millis(2500))?;
-        let bus = override_bus.or(observed);
-        match (bus, override_bus.is_some()) {
-            (Some(b), true) => eprintln!("bus:   0x{b:02x} (--bus override)"),
-            (Some(b), false) => eprintln!("bus:   0x{b:02x} (discovered)"),
-            (None, _) => {
-                let d = protocol::DEFAULT_DEVICE_TABLE_ID;
-                if seen == 0 {
-                    eprintln!("bus:   0x{d:02x} (default) — the gateway sent no data.");
-                    eprintln!("{GATEWAY_SILENT_NOTE}");
+        let attempts = if override_bus.is_some() { 1 } else { 4 };
+        let d = protocol::DEFAULT_DEVICE_TABLE_ID;
+        for attempt in 1..=attempts {
+            let mut c = self.connect()?;
+            let (observed, colors, seen) = c.observe(Duration::from_millis(2000))?;
+            let last = attempt == attempts;
+            if seen > 0 || override_bus.is_some() || last {
+                let bus = override_bus.or(observed).unwrap_or(d);
+                if override_bus.is_some() {
+                    eprintln!("bus:   0x{bus:02x} (--bus override)");
+                } else if let Some(b) = observed {
+                    eprintln!("bus:   0x{b:02x} (discovered)");
+                } else if seen > 0 {
+                    eprintln!("bus:   0x{bus:02x} (default; gateway streaming, {seen} frames)");
                 } else {
-                    eprintln!(
-                        "bus:   0x{d:02x} (default) — saw {seen} frames but couldn't spot the bus."
-                    );
-                    eprintln!("       Find it with `onecontrol monitor` and pass `--bus 0xNN`.");
+                    eprintln!("bus:   0x{bus:02x} (default) — the gateway sent no data.");
+                    eprintln!("{GATEWAY_SILENT_NOTE}");
                 }
+                return Ok((c, bus, colors));
             }
+            drop(c);
+            eprintln!("wait:  gateway silent (attempt {attempt}/{attempts}); retrying in 1.2s…");
+            std::thread::sleep(Duration::from_millis(1200));
         }
-        Ok((bus.unwrap_or(protocol::DEFAULT_DEVICE_TABLE_ID), colors))
+        unreachable!("loop returns on the last attempt")
     }
 
     /// Apply an action to a device (name or `0xNN`). Colorable lights get
@@ -287,11 +298,11 @@ impl Cli {
             eprintln!("unknown device '{device}' (try: lights, pump, heater, or 0xNN)");
             return Ok(ExitCode::FAILURE);
         };
-        let mut c = self.connect()?;
-        // One observe pass gives us the session bus id and each device's current
-        // color (to drive on/off/brightness on an RGB light).
-        let (bus, colors) = self.resolve_session(&mut c)?;
+        // Connect, wait for a live session, and learn the bus and current color
+        // (to drive on/off/brightness on an RGB light).
+        let (mut c, bus, colors) = self.connect_active()?;
         let reg = Registry::default();
+        let mut acted: Vec<u8> = Vec::new();
         for d in devices {
             let is_rgb = colors.contains_key(&d.id) || reg.is_light(d.id);
             match action {
@@ -303,7 +314,7 @@ impl Cli {
                     println!("0x{:02x} -> ON #{}", d.id, hexcolor(rgb));
                 }
                 Action::Off if is_rgb => {
-                    c.set_rgb(bus, d.id, [0, 0, 0])?;
+                    c.set_rgb_off(bus, d.id)?;
                     println!("0x{:02x} -> OFF", d.id);
                 }
                 Action::On => {
@@ -337,7 +348,10 @@ impl Cli {
                     println!("0x{:02x} -> {pct}% #{}", d.id, hexcolor(rgb));
                 }
             }
+            acted.push(d.id);
         }
+        // Wait for the gateway to echo the command back — proof it landed.
+        report_confirmation(&mut c, &acted, bus)?;
         Ok(ExitCode::SUCCESS)
     }
 
@@ -390,8 +404,7 @@ impl Cli {
             InOut::Out => "out",
         };
 
-        let mut c = self.connect()?;
-        let (bus, _) = self.resolve_session(&mut c)?;
+        let (mut c, bus, _) = self.connect_active()?;
 
         // Ctrl-C flips the flag; run_movement sees it and stops cleanly.
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -636,6 +649,25 @@ fn full_hue(rgb: [u8; 3]) -> Option<[u8; 3]> {
 
 fn scale(rgb: [u8; 3], pct: u8) -> [u8; 3] {
     rgb.map(|c| ((c as u16 * pct as u16 + 50) / 100) as u8)
+}
+
+/// Read briefly for the gateway's echo of a just-sent command and report
+/// whether it landed. The echo also carries the live bus (byte 2), so a
+/// mismatch with the bus we used explains a silent no-op.
+fn report_confirmation(c: &mut Client, devices: &[u8], bus_used: u8) -> io::Result<()> {
+    match c.confirm(devices, Duration::from_millis(1000))? {
+        Some(bus) if bus == bus_used => eprintln!("ok:    gateway confirmed (echo on bus 0x{bus:02x})"),
+        Some(bus) => {
+            eprintln!("note:  gateway echoed on bus 0x{bus:02x}, not the 0x{bus_used:02x} used —");
+            eprintln!("       re-run with `--bus 0x{bus:02x}` so the command takes effect.");
+        }
+        None => {
+            eprintln!("warn:  no echo from the gateway — the command may not have taken effect.");
+            eprintln!("       If nothing changed, the bus is likely wrong; try `--bus 0xNN`");
+            eprintln!("       (or make sure the OneControl app is fully closed).");
+        }
+    }
+    Ok(())
 }
 
 fn parse_u8(s: &str) -> Option<u8> {

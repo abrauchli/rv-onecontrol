@@ -198,13 +198,16 @@ is the risky direction. If `0x02` turns out wrong, capture yourself extending
 patio awnings on the reference coach were `0xf4` (main) and `0xe9` (side);
 duration is clamped to 60 s. Retracting both took ~10 s each.
 
-> **Per-session bus id.** Commands carry a byte (the old "DeviceTableId") that the
-> gateway **reassigns every session** — it was `0xd6` in one capture and `0x2a`
-> in another. The tool now **auto-detects** it: on connect it watches the
-> gateway's status broadcasts for ~2 s and derives the value (it's the broadcast
-> bus + 2, verified across both captures). You'll see `bus: 0xNN (discovered)`.
-> If it can't detect one it falls back to `0xd6` and says so; if commands are
-> then ignored, that mismatch is the first thing to suspect.
+> **Bus id, reliability, and confirmation.** Commands carry a byte (the old
+> "DeviceTableId") that the gateway can reassign per session (`0xd6` in one
+> capture, `0x2a` in another). On some gateways it isn't in the passive stream,
+> so the tool defaults to `0xd6` — pass **`--bus 0xNN`** to override. After every
+> command the tool waits for the gateway's **echo** and prints `ok: gateway
+> confirmed` (or warns if nothing echoed, which usually means a wrong bus or the
+> app is still connected). The gateway serves **one client at a time** and its
+> slot can linger from a previous run, so a connect sometimes gets silence for a
+> few seconds; the tool now **retries automatically** (`wait: gateway silent …
+> retrying`) until it's streaming.
 
 ### Other
 

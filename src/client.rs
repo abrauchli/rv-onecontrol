@@ -72,6 +72,29 @@ impl Client {
         self.send_wire(&protocol::set_rainbow_wire(bus, device))
     }
 
+    /// Turn an RGB light off (mode `0x00`).
+    pub fn set_rgb_off(&mut self, bus: u8, device: u8) -> io::Result<()> {
+        self.send_wire(&protocol::set_rgb_off_wire(bus, device))
+    }
+
+    /// After sending a command, watch for the gateway's echo — a command-family
+    /// frame (flag `0x80`/`0x81`) for one of `devices`. Its presence confirms
+    /// the command landed; byte 2 is the live bus. Returns the echoed bus id, or
+    /// `None` if nothing echoed within `dur`.
+    pub fn confirm(&mut self, devices: &[u8], dur: Duration) -> io::Result<Option<u8>> {
+        let mut bus = None;
+        self.read_payloads_for(dur, |p| {
+            if bus.is_none()
+                && p.len() >= 4
+                && (p[1] == protocol::FLAG || p[1] == protocol::FLAG_LEGACY)
+                && devices.contains(&p[3])
+            {
+                bus = Some(p[2]);
+            }
+        })?;
+        Ok(bus)
+    }
+
     /// Drive a movement device (awning/slide/jack) for `dur`, holding it with
     /// begin→commit, then keepalive+move each tick, and always finishing with
     /// stop→end. Returns early (still stopping cleanly) as soon as `stop`
