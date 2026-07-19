@@ -121,11 +121,28 @@ bytes. The crate now uses the real transport. See `APP-INTERNALS.md`.
 4. **Auth/pairing** — the captured app just opened TCP and talked; only one
    already-provisioned session was seen.
 
+## Telemetry decoded + `status` CLI (2026-07-18)
+
+Decoded the gateway→phone telemetry from the capture (all COBS/CRC-valid) and
+shipped a human-friendly `status`/`list` CLI (`src/status.rs`):
+
+- **Device value**: `01 03 <id> <val>` — switches report `0`/`1`; tanks/sensors
+  report a **percentage 0–100** (both full tanks read `0x64`). A fuel tank at
+  22 % will read `01 03 <id> 0x16`.
+- **Analog/battery**: `05 03 <id> 00 <hi> <lo> …` → `u16(hi,lo)/256` volts
+  (battery ≈ 13.2 V).
+
+`status` groups these into Tanks (with bars) / Power / Switches; `list` dumps
+every id+value for discovery; `--name 0xNN=Label` labels devices. **Not yet
+field-tested** (capture network had no internet). The one thing still needing
+the device table is automatic id→name/kind for *unknown* ids — currently a
+built-in map (from the capture) + a value heuristic + `--name`.
+
 ## Next steps to unblock
 
-- [ ] Read the device-table decoder + `Can*Index` constants in the decompiled
-      `OneControl.Direct.MyRvLink.dll`; implement an enumeration parser + a
-      `status` subcommand (decoded tank %, battery V, on/off, with labels).
+- [ ] Parse the device table (`GetDevices` record layout / `Can*Index` in
+      `OneControl.Direct.MyRvLink.dll`) to auto-map id→`FunctionName`→label/kind,
+      removing the heuristic and the need for `--name`.
 - [ ] Read the `ActionDimmable`/`ActionMovement`/`ActionHvac` `Encode()` methods
       and add those commands to `protocol.rs`.
 - [ ] Capture a `monitor` session with a tank at **33 % or 66 %** to confirm the

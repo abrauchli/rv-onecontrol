@@ -29,3 +29,4 @@ pub mod client;
 pub mod cobs;
 pub mod crc;
 pub mod protocol;
+pub mod status;

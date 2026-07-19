@@ -65,29 +65,63 @@ cargo build --release
 
 ## CLI usage
 
-```sh
-# See exactly what would be sent, without connecting:
-onecontrol --dry-run on lights
-#   light-ch1 on -> 00440180d66702838000
-#   light-ch2 on -> 00440180d6700283b000
+Join the coach's `MyRV_*` WiFi first (default gateway `192.168.1.1:6969`).
 
-# Control a coach on the default gateway (192.168.1.1:6969):
+### Read status
+
+```sh
+onecontrol status
+```
+```
+Tanks
+  Grey tank         [##########] 100%
+  Black tank 2      [##########] 100%
+  Fuel              [##........]  22%
+  Fresh tank        [..........]   0%
+
+Power
+  Battery           13.2 V
+
+Switches
+  Water pump        OFF
+  Water heater      ON
+  Light 1           OFF
+```
+
+Ids are coach-specific. `list` shows every id seen with its raw value — the
+discovery aid for mapping your own devices — and `--name` labels them:
+
+```sh
+onecontrol list                       # what's out there
+onecontrol status --name 0x46=Fuel --name 0x2a="Fresh tank"
+```
+
+### Trigger actions
+
+```sh
 onecontrol on pump
 onecontrol off heater
-onecontrol --addr 192.168.1.1:6969 on lights
+onecontrol on lights                  # both light channels
+onecontrol on 0x4d                    # a device id you discovered
+```
 
-# Target a device id you discovered yourself:
-onecontrol on 0x4d
+### Other
 
-# Watch the live decoded payload stream (great for discovering your coach's ids):
-onecontrol monitor --secs 20
-
-# Send an arbitrary MyRvLink payload; CRC + COBS framing added for you:
-onecontrol raw 0180d6d40083
+```sh
+onecontrol dump pump on               # show the wire bytes, don't connect
+onecontrol raw 0180d6d40083           # send a raw payload (CRC+COBS added)
+onecontrol monitor --secs 20          # dump decoded payloads (debug)
 ```
 
 Device names: `lights`, `light1`, `light2`, `pump`, `heater`, or any `0xNN` /
-decimal id.
+decimal id. See the layout offline with `cargo run --example demo_status`.
+
+> **Status decoding** is derived from the reference capture (tank % via
+> `01 03 <id> <val>`, battery via `05 03 …`) and validated in tests, but it has
+> **not been run against a live coach yet** — the network in the capture had no
+> internet, so field-testing is on the owner. A value like the fuel tank's 22 %
+> shows up clearly; switch vs. tank for unknown ids is a heuristic you can pin
+> down with `--name`.
 
 ## Library usage
 
