@@ -87,10 +87,21 @@ Scan:  192.168.0.0/24 + 192.168.1.1 on port 6969…
 Found: 192.168.0.42:6969
 ```
 
-If nothing's found on your subnet, the gateway may be routed off-subnet (the
-reference coach put it on `192.168.1.1`, reached via the AP). `discover` prints
-the exact `ip route add … via <your-router>` to run in that case. Needs
-`nmcli`/`ip` (NetworkManager) for the WiFi and subnet bits.
+If nothing's found on your subnet, the gateway is usually a **separate device on
+the same WiFi but a different IP subnet** (the reference coach: the phone got
+`192.168.0.106/24`-ish but the gateway was a distinct device at `192.168.1.1`,
+which the app reaches by ARPing for it directly — the phone's netmask is wide
+enough to treat it as on-link). Your `/24` DHCP lease can't reach it, so add a
+**link route** (it's on-link, *not* behind your router):
+
+```sh
+sudo ip route add 192.168.1.0/24 dev wlan0    # your WiFi interface
+onecontrol --addr 192.168.1.1:6969 status
+# or let the tool do it:
+onecontrol discover --fix                      # adds the route (sudo), re-probes
+```
+
+Needs `nmcli`/`ip` (NetworkManager) for the WiFi and subnet bits.
 
 ### Read status
 

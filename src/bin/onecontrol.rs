@@ -45,7 +45,11 @@ enum Command {
     /// Turn a device off.
     Off { name: String },
     /// Find the OneControl gateway on the current network.
-    Discover,
+    Discover {
+        /// If the gateway is on an unreachable subnet, add the link route (sudo).
+        #[arg(long)]
+        fix: bool,
+    },
     /// List MyRV WiFi networks, or connect to one: `wifi connect <ssid>`.
     Wifi {
         #[command(subcommand)]
@@ -91,8 +95,8 @@ impl Cli {
             Command::Off { name } => self.set(name, false),
             Command::Status { secs, names } => self.snapshot(*secs, names, false),
             Command::List { secs, names } => self.snapshot(*secs, names, true),
-            Command::Discover => {
-                match discover_gateway() {
+            Command::Discover { fix } => {
+                match discover_gateway(*fix) {
                     Some(addr) => println!("\nUse it:  onecontrol --addr {addr} status"),
                     None => return Ok(ExitCode::FAILURE),
                 }
@@ -137,7 +141,7 @@ impl Cli {
                 format!("{a}:{PORT}")
             });
         }
-        discover_gateway().ok_or_else(|| {
+        discover_gateway(false).ok_or_else(|| {
             io::Error::other("could not find a gateway; run `onecontrol discover` for details")
         })
     }
@@ -201,8 +205,9 @@ impl Cli {
 }
 
 /// Diagnose the network and scan for the gateway. Prints progress to stderr;
-/// returns `host:port` if found.
-fn discover_gateway() -> Option<String> {
+/// returns `host:port` if found. With `fix`, adds the link route (sudo) when
+/// the gateway looks off-subnet, then re-probes.
+fn discover_gateway(fix: bool) -> Option<String> {
     match discover::current_ssid() {
         Some(ssid) if ssid.starts_with("MyRV") => eprintln!("WiFi:  \"{ssid}\" (MyRV network)"),
         Some(ssid) => {
@@ -240,26 +245,42 @@ fn discover_gateway() -> Option<String> {
 
     eprintln!("Found: nothing listening on {PORT} in {net}.0/24.");
     let cap = discover::CAPTURE_GATEWAY.octets();
-    if let Some(router) = discover::default_gateway() {
-        let r = router.octets();
-        let router_reaches_capture_subnet = r[..3] == cap[..3];
-        if !router_reaches_capture_subnet {
+    let cap_net = format!("{}.{}.{}", cap[0], cap[1], cap[2]);
+    if o[..3] != cap[..3] {
+        // The gateway is typically a *separate* device on the same WiFi (same
+        // L2) but a different IP subnet — the app's phone reaches it by ARPing
+        // for it directly (wide netmask). A link-scoped route does the same.
+        eprintln!(
+            "Hint:  the gateway is likely a separate device at {} on this same WiFi,",
+            discover::CAPTURE_GATEWAY
+        );
+        eprintln!("       in subnet {cap_net}.0/24 which your /{prefix} lease can't reach.");
+        if fix {
+            eprintln!("Fix:   adding link route {cap_net}.0/24 dev {iface} (sudo)…");
+            if let Err(e) = discover::add_link_route(&cap_net, &iface) {
+                eprintln!("       {e}");
+                return None;
+            }
+            if discover::reachable(discover::CAPTURE_GATEWAY, Duration::from_millis(800)) {
+                eprintln!(
+                    "Found: {}:{PORT} (via new route)",
+                    discover::CAPTURE_GATEWAY
+                );
+                return Some(format!("{}:{PORT}", discover::CAPTURE_GATEWAY));
+            }
             eprintln!(
-                "Hint:  the gateway may be on another subnet (the capture used {}).",
+                "       route added but {}:{PORT} still not answering.",
                 discover::CAPTURE_GATEWAY
             );
-            eprintln!("       your router is {router}; add a route and retry:");
-            eprintln!(
-                "         sudo ip route add {}.{}.{}.0/24 via {router}",
-                cap[0], cap[1], cap[2]
-            );
-            eprintln!(
-                "         onecontrol --addr {}:{PORT} status",
-                discover::CAPTURE_GATEWAY
-            );
+            return None;
         }
-    } else {
-        eprintln!("Hint:  no default route — try `onecontrol monitor` or check DHCP.");
+        eprintln!("       Add a link route (it's on-link, NOT behind your router):");
+        eprintln!("         sudo ip route add {cap_net}.0/24 dev {iface}");
+        eprintln!(
+            "         onecontrol --addr {}:{PORT} status",
+            discover::CAPTURE_GATEWAY
+        );
+        eprintln!("       …or `onecontrol discover --fix` to add it for you (uses sudo).");
     }
     None
 }

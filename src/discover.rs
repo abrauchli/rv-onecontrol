@@ -121,6 +121,28 @@ pub fn scan(candidates: &[Ipv4Addr], timeout: Duration) -> Vec<Ipv4Addr> {
     found
 }
 
+/// Is `ip:PORT` reachable right now?
+pub fn reachable(ip: Ipv4Addr, timeout: Duration) -> bool {
+    TcpStream::connect_timeout(&SocketAddr::from((ip, PORT)), timeout).is_ok()
+}
+
+/// Add a link-scoped route to `<net>.0/24` on `iface` (via sudo). `net` is the
+/// first three octets, e.g. `"192.168.1"`. The gateway sits on the same WiFi
+/// L2, so a `dev` (on-link) route — not a `via` route — is what's needed.
+pub fn add_link_route(net: &str, iface: &str) -> std::io::Result<()> {
+    let dst = format!("{net}.0/24");
+    let status = Command::new("sudo")
+        .args(["ip", "route", "add", &dst, "dev", iface])
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "`sudo ip route add {dst} dev {iface}` failed"
+        )))
+    }
+}
+
 /// Undo `nmcli -t` field escaping (`\:` and `\\`).
 fn unescape_nmcli(s: &str) -> String {
     s.replace("\\:", ":").replace("\\\\", "\\")
