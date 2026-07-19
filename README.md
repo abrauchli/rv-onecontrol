@@ -125,12 +125,20 @@ Switches
 ```
 
 Ids are coach-specific. `list` shows every id seen with its raw value — the
-discovery aid for mapping your own devices — and `--name` labels them:
+discovery aid for mapping your own devices. Label them once and it sticks
+(saved to `~/.config/onecontrol/names.conf`):
 
 ```sh
-onecontrol list                       # what's out there
-onecontrol status --name 0x46=Fuel --name 0x2a="Fresh tank"
+onecontrol list                       # what's out there; find the tank reading ~22
+onecontrol name 0x79 Fuel             # persists the label
+onecontrol name 0x27 "Grey tank"
+onecontrol status                     # now shows named devices
+onecontrol status --name 0x2a="Fresh tank"   # one-off override
 ```
+
+A label that mentions a tank/fuel/battery is also classified as that **kind**,
+so `name 0x79 Fuel` makes an otherwise-ambiguous `0`-valued reading show up
+under Tanks (at 0 %) instead of as an off switch.
 
 ### Trigger actions
 

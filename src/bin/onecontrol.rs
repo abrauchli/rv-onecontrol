@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use rv_onecontrol::client::Client;
 use rv_onecontrol::protocol::{self, device_by_name};
 use rv_onecontrol::status::{self, Registry, Sample};
-use rv_onecontrol::{discover, discover::PORT};
+use rv_onecontrol::{config, discover, discover::PORT};
 
 /// Control and read a Lippert OneControl / MyRvLink gateway over its local
 /// WiFi (TCP 6969). Join the coach's `MyRV_*` network first.
@@ -44,6 +44,8 @@ enum Command {
     On { name: String },
     /// Turn a device off.
     Off { name: String },
+    /// Save a persistent label for a device id: `name 0x79 Fuel`.
+    Name { id: String, label: String },
     /// Find the OneControl gateway on the current network.
     Discover {
         /// If the gateway is on an unreachable subnet, add the link route (sudo).
@@ -93,6 +95,15 @@ impl Cli {
         match &self.cmd {
             Command::On { name } => self.set(name, true),
             Command::Off { name } => self.set(name, false),
+            Command::Name { id, label } => {
+                let Some((id, _)) = config::parse_line(&format!("{id}={label}")) else {
+                    eprintln!("bad id '{id}' (expected 0xNN or decimal)");
+                    return Ok(ExitCode::FAILURE);
+                };
+                let path = config::save_name(id, label)?;
+                println!("saved 0x{id:02x} = \"{label}\"  ({})", path.display());
+                Ok(ExitCode::SUCCESS)
+            }
             Command::Status { secs, names } => self.snapshot(*secs, names, false),
             Command::List { secs, names } => self.snapshot(*secs, names, true),
             Command::Discover { fix } => {
@@ -165,9 +176,12 @@ impl Cli {
 
     fn snapshot(&self, secs: u64, names: &[String], list: bool) -> io::Result<ExitCode> {
         let mut reg = Registry::default();
+        for (id, label) in config::load_names() {
+            reg.name(id, &label);
+        }
         for spec in names {
-            if let Some((id, label)) = parse_name_spec(spec) {
-                reg.name(id, label);
+            if let Some((id, label)) = config::parse_line(spec) {
+                reg.name(id, &label);
             } else {
                 eprintln!("ignoring bad --name '{spec}' (expected 0xNN=Label)");
             }
@@ -208,10 +222,11 @@ impl Cli {
 /// returns `host:port` if found. With `fix`, adds the link route (sudo) when
 /// the gateway looks off-subnet, then re-probes.
 fn discover_gateway(fix: bool) -> Option<String> {
-    match discover::current_ssid() {
-        Some(ssid) if ssid.starts_with("MyRV") => eprintln!("WiFi:  \"{ssid}\" (MyRV network)"),
-        Some(ssid) => {
-            eprintln!("WiFi:  \"{ssid}\" — not a MyRV_ network.");
+    let ssid = discover::current_ssid();
+    match &ssid {
+        Some(s) if s.starts_with("MyRV") => eprintln!("WiFi:  \"{s}\" (MyRV network)"),
+        Some(s) => {
+            eprintln!("WiFi:  \"{s}\" — not a MyRV_ network.");
             let nets = discover::list_myrv_ssids();
             if !nets.is_empty() {
                 eprintln!("       MyRV networks in range: {}", nets.join(", "));
@@ -266,6 +281,12 @@ fn discover_gateway(fix: bool) -> Option<String> {
                     "Found: {}:{PORT} (via new route)",
                     discover::CAPTURE_GATEWAY
                 );
+                if let Some(s) = &ssid {
+                    eprintln!("Tip:   the route is temporary; persist it across reconnects with:");
+                    eprintln!(
+                        "         sudo nmcli connection modify \"{s}\" +ipv4.routes \"{cap_net}.0/24\""
+                    );
+                }
                 return Some(format!("{}:{PORT}", discover::CAPTURE_GATEWAY));
             }
             eprintln!(
@@ -327,16 +348,4 @@ fn parse_hex(s: &str) -> io::Result<Vec<u8>> {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
         })
         .collect()
-}
-
-/// Parse `0xNN=Label` (or `NN=Label`) into `(id, label)`.
-fn parse_name_spec(spec: &str) -> Option<(u8, &str)> {
-    let (id_s, label) = spec.split_once('=')?;
-    let id_s = id_s.trim();
-    let id = if let Some(h) = id_s.strip_prefix("0x").or_else(|| id_s.strip_prefix("0X")) {
-        u8::from_str_radix(h, 16).ok()?
-    } else {
-        id_s.parse().ok()?
-    };
-    Some((id, label.trim()))
 }
