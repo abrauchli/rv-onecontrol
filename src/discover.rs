@@ -62,24 +62,85 @@ pub fn connect_ssid(ssid: &str) -> std::io::Result<()> {
     }
 }
 
-/// Local IPv4 address, prefix length, and interface, from `ip -o -4 addr`.
+/// Local IPv4 address, prefix length, and interface for the network we're on.
+///
+/// Prefers the **connected WiFi** interface (via nmcli) — that's the one joined
+/// to the coach's `MyRV_*` network — falling back to the first non-virtual
+/// interface with a global IPv4 (skipping bridges, docker, veth, VPNs, …). This
+/// avoids picking a `virbr0`/`docker0` bridge that happens to sort first.
 pub fn local_ipv4() -> Option<(Ipv4Addr, u8, String)> {
+    if let Some(iface) = wifi_iface() {
+        if let Some((ip, prefix)) = iface_ipv4(&iface) {
+            return Some((ip, prefix, iface));
+        }
+    }
     let out = Command::new("ip")
         .args(["-o", "-4", "addr", "show", "scope", "global"])
         .output()
         .ok()?;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
+        let iface = parts.get(1).copied().unwrap_or("");
+        if is_virtual(iface) {
+            continue;
+        }
         let Some(pos) = parts.iter().position(|&p| p == "inet") else {
             continue;
         };
-        let iface = parts.get(1).copied().unwrap_or("").to_string();
-        let (ip, prefix) = parts.get(pos + 1)?.split_once('/')?;
-        if let (Ok(ip), Ok(prefix)) = (ip.parse(), prefix.parse()) {
-            return Some((ip, prefix, iface));
+        if let Some((ip, prefix)) = parts.get(pos + 1).and_then(|c| c.split_once('/')) {
+            if let (Ok(ip), Ok(prefix)) = (ip.parse(), prefix.parse()) {
+                return Some((ip, prefix, iface.to_string()));
+            }
         }
     }
     None
+}
+
+/// The connected WiFi interface name, per `nmcli`.
+fn wifi_iface() -> Option<String> {
+    let out = Command::new("nmcli")
+        .args(["-t", "-f", "device,type,state", "dev"])
+        .output()
+        .ok()?;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let f: Vec<&str> = line.splitn(3, ':').collect();
+        if f.len() == 3 && f[1] == "wifi" && f[2].starts_with("connected") {
+            return Some(f[0].to_string());
+        }
+    }
+    None
+}
+
+fn iface_ipv4(iface: &str) -> Option<(Ipv4Addr, u8)> {
+    let out = Command::new("ip")
+        .args(["-o", "-4", "addr", "show", "dev", iface])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    let pos = parts.iter().position(|&p| p == "inet")?;
+    let (ip, prefix) = parts.get(pos + 1)?.split_once('/')?;
+    Some((ip.parse().ok()?, prefix.parse().ok()?))
+}
+
+fn is_virtual(iface: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "lo",
+        "virbr",
+        "docker",
+        "veth",
+        "br-",
+        "tun",
+        "tap",
+        "wg",
+        "vnet",
+        "vmnet",
+        "bond",
+        "dummy",
+        "tailscale",
+        "zt",
+    ];
+    PREFIXES.iter().any(|p| iface.starts_with(p))
 }
 
 /// Default-route gateway (the AP), from `ip route show default`.
