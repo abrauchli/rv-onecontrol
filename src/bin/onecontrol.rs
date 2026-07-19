@@ -19,6 +19,11 @@ struct Cli {
     #[arg(long, global = true)]
     addr: Option<String>,
 
+    /// Command bus id (0xNN). Overrides auto-detection; use if the tool can't
+    /// see the gateway's status stream. Find it via `onecontrol monitor`.
+    #[arg(long, global = true)]
+    bus: Option<String>,
+
     #[command(subcommand)]
     cmd: Command,
 }
@@ -126,6 +131,10 @@ enum InOut {
 
 /// The gateway serves a single client at a time; a connected app blocks us.
 const SINGLE_CLIENT_NOTE: &str = "note:  the gateway serves one client at a time. If the OneControl app is\n       open on a phone/tablet (or another session is connected), close it and retry.";
+
+/// Connected but silent: the gateway took our TCP connection but streamed no
+/// telemetry — almost always because the app holds the single-client session.
+const GATEWAY_SILENT_NOTE: &str = "       The gateway serves ONE client at a time and it went silent, which\n       almost always means the OneControl app is open on your phone/tablet.\n       Close it completely, then retry. (Commands sent now are ignored, and\n       the bus can't be auto-detected without the status stream.)";
 
 fn main() -> ExitCode {
     match Cli::parse().run() {
@@ -242,6 +251,35 @@ impl Cli {
         Client::connect(self.addr()?)
     }
 
+    /// Observe the stream to resolve the command bus id and current colors,
+    /// honouring a `--bus` override and reporting clearly what happened. If the
+    /// gateway sent nothing, warn that the app is probably holding the session.
+    fn resolve_session(
+        &self,
+        c: &mut Client,
+    ) -> io::Result<(u8, std::collections::BTreeMap<u8, [u8; 3]>)> {
+        let override_bus = self.bus.as_deref().and_then(parse_u8);
+        let (observed, colors, seen) = c.observe(Duration::from_millis(2500))?;
+        let bus = override_bus.or(observed);
+        match (bus, override_bus.is_some()) {
+            (Some(b), true) => eprintln!("bus:   0x{b:02x} (--bus override)"),
+            (Some(b), false) => eprintln!("bus:   0x{b:02x} (discovered)"),
+            (None, _) => {
+                let d = protocol::DEFAULT_DEVICE_TABLE_ID;
+                if seen == 0 {
+                    eprintln!("bus:   0x{d:02x} (default) — the gateway sent no data.");
+                    eprintln!("{GATEWAY_SILENT_NOTE}");
+                } else {
+                    eprintln!(
+                        "bus:   0x{d:02x} (default) — saw {seen} frames but couldn't spot the bus."
+                    );
+                    eprintln!("       Find it with `onecontrol monitor` and pass `--bus 0xNN`.");
+                }
+            }
+        }
+        Ok((bus.unwrap_or(protocol::DEFAULT_DEVICE_TABLE_ID), colors))
+    }
+
     /// Apply an action to a device (name or `0xNN`). Colorable lights get
     /// on/off/brightness/color/rainbow; plain switches get on/off.
     fn apply(&self, device: &str, action: &Action) -> io::Result<ExitCode> {
@@ -252,17 +290,7 @@ impl Cli {
         let mut c = self.connect()?;
         // One observe pass gives us the session bus id and each device's current
         // color (to drive on/off/brightness on an RGB light).
-        let (bus, colors) = c.observe(Duration::from_millis(2500))?;
-        let bus = bus.unwrap_or_else(|| {
-            eprintln!(
-                "bus:   0x{:02x} (default — no status seen to auto-detect)",
-                protocol::DEFAULT_DEVICE_TABLE_ID
-            );
-            protocol::DEFAULT_DEVICE_TABLE_ID
-        });
-        if !colors.is_empty() {
-            eprintln!("bus:   0x{bus:02x} (discovered)");
-        }
+        let (bus, colors) = self.resolve_session(&mut c)?;
         let reg = Registry::default();
         for d in devices {
             let is_rgb = colors.contains_key(&d.id) || reg.is_light(d.id);
@@ -363,8 +391,7 @@ impl Cli {
         };
 
         let mut c = self.connect()?;
-        let (bus, _) = c.observe(Duration::from_millis(2500))?;
-        let bus = bus.unwrap_or(protocol::DEFAULT_DEVICE_TABLE_ID);
+        let (bus, _) = self.resolve_session(&mut c)?;
 
         // Ctrl-C flips the flag; run_movement sees it and stops cleanly.
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -379,7 +406,7 @@ impl Cli {
             .to_le_bytes();
 
         eprintln!(
-            "bus:   0x{bus:02x}; awning 0x{dev:02x} {dir} (code 0x{code:02x}) for {secs:.1}s — Ctrl-C to stop"
+            "awning 0x{dev:02x} {dir} (code 0x{code:02x}) for {secs:.1}s — Ctrl-C to stop"
         );
         let completed = c.run_movement(
             bus,

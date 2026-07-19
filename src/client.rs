@@ -11,8 +11,10 @@ use crate::protocol::{self, Device};
 pub const DEFAULT_ADDR: &str = "192.168.1.1:6969";
 
 /// Result of [`Client::observe`]: the session command bus id (if learned) and
-/// the latest RGB color reported per device id.
-pub type Session = (Option<u8>, std::collections::BTreeMap<u8, [u8; 3]>);
+/// the latest RGB color reported per device id, and the total number of
+/// payloads seen (0 means the gateway sent nothing — usually the app is holding
+/// the single-client session).
+pub type Session = (Option<u8>, std::collections::BTreeMap<u8, [u8; 3]>, usize);
 
 pub struct Client {
     stream: TcpStream,
@@ -127,7 +129,9 @@ impl Client {
     pub fn observe(&mut self, dur: Duration) -> io::Result<Session> {
         let mut counts: std::collections::HashMap<u8, u32> = std::collections::HashMap::new();
         let mut colors: std::collections::BTreeMap<u8, [u8; 3]> = std::collections::BTreeMap::new();
+        let mut seen = 0usize;
         self.read_payloads_for(dur, |p| {
+            seen += 1;
             if p.len() >= 6
                 && (p[1] == protocol::FLAG || p[1] == protocol::FLAG_LEGACY)
                 && p[3] != 0x4a
@@ -144,7 +148,7 @@ impl Client {
             .into_iter()
             .max_by_key(|&(_, n)| n)
             .map(|(status_bus, _)| status_bus.wrapping_add(2));
-        Ok((bus, colors))
+        Ok((bus, colors, seen))
     }
 
     /// Learn the current session's command **bus id** (command byte 3) by
