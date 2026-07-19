@@ -23,6 +23,7 @@ pub enum Kind {
     Switch,
     Tank,
     Battery,
+    Light,
     Unknown,
 }
 
@@ -33,6 +34,8 @@ pub enum Sample {
     Byte(u8),
     /// Volts from an `05 03 <id> …` analog report.
     Volts(f32),
+    /// RGB color from an `08 03 <id> <mode> <r> <g> <b>` report.
+    Rgb([u8; 3]),
 }
 
 /// Parse a decoded MyRvLink payload into `(device_id, sample)`, if recognized.
@@ -43,6 +46,14 @@ pub fn parse(payload: &[u8]) -> Option<(u8, Sample)> {
     if payload.len() >= 6 && payload[0] == 0x05 && payload[1] == 0x03 {
         let raw = u16::from_be_bytes([payload[4], payload[5]]);
         return Some((payload[2], Sample::Volts(raw as f32 / 256.0)));
+    }
+    // RGB light: 08 03 <id> <mode> <r> <g> <b>. Require ≥2 non-zero color bytes
+    // so single-value 08 03 records (padded with zeros) aren't misread as color.
+    if payload.len() >= 7 && payload[0] == 0x08 && payload[1] == 0x03 {
+        let rgb = [payload[4], payload[5], payload[6]];
+        if rgb.iter().filter(|&&c| c != 0).count() >= 2 {
+            return Some((payload[2], Sample::Rgb(rgb)));
+        }
     }
     None
 }
@@ -101,13 +112,14 @@ impl Registry {
     /// Resolve a raw sample into a named [`Reading`].
     pub fn resolve(&self, id: u8, sample: Sample) -> Reading {
         let (name, mut kind) = self.lookup(id);
-        // Unknown byte devices: guess switch vs level from the value.
+        // Unknown devices: guess a kind from the sample shape.
         if kind == Kind::Unknown {
-            if let Sample::Byte(v) = sample {
-                kind = if v <= 1 { Kind::Switch } else { Kind::Tank };
-            } else {
-                kind = Kind::Battery;
-            }
+            kind = match sample {
+                Sample::Byte(v) if v <= 1 => Kind::Switch,
+                Sample::Byte(_) => Kind::Tank,
+                Sample::Volts(_) => Kind::Battery,
+                Sample::Rgb(_) => Kind::Light,
+            };
         }
         Reading {
             id,
@@ -123,6 +135,7 @@ impl Registry {
 pub fn render_status(readings: &[Reading]) -> String {
     let mut tanks = Vec::new();
     let mut power = Vec::new();
+    let mut lights = Vec::new();
     let mut switches = Vec::new();
     for r in readings {
         match (r.kind, r.sample) {
@@ -132,6 +145,9 @@ pub fn render_status(readings: &[Reading]) -> String {
             }
             (Kind::Battery, Sample::Volts(v)) => power.push(format!("{:<18}{v:.1} V", r.name)),
             (Kind::Battery, Sample::Byte(v)) => power.push(format!("{:<18}{v}", r.name)),
+            (_, Sample::Rgb([red, g, b])) => {
+                lights.push(format!("{:<18}#{red:02x}{g:02x}{b:02x}", r.name))
+            }
             (_, Sample::Byte(v)) => switches.push(format!(
                 "{:<18}{}",
                 r.name,
@@ -141,7 +157,12 @@ pub fn render_status(readings: &[Reading]) -> String {
         }
     }
     let mut out = String::new();
-    for (title, rows) in [("Tanks", tanks), ("Power", power), ("Switches", switches)] {
+    for (title, rows) in [
+        ("Tanks", tanks),
+        ("Power", power),
+        ("Lights", lights),
+        ("Switches", switches),
+    ] {
         if !rows.is_empty() {
             out.push_str(&format!("\n{title}\n"));
             for row in rows {
@@ -159,6 +180,7 @@ pub fn render_list(readings: &[Reading]) -> String {
         let val = match r.sample {
             Sample::Byte(v) => format!("0x{v:02x} ({v})"),
             Sample::Volts(v) => format!("{v:.2} V"),
+            Sample::Rgb([red, g, b]) => format!("#{red:02x}{g:02x}{b:02x}"),
         };
         out.push_str(&format!(
             "0x{:02x}   {:<10}{:<18}{}\n",
@@ -249,6 +271,21 @@ mod tests {
         let out = render_status(&[reg.resolve(0x46, Sample::Byte(22))]);
         assert!(out.contains("Fuel"));
         assert!(out.contains("[##........]"), "{out}"); // 22% -> 2 cells
+    }
+
+    #[test]
+    fn rgb_accent_light_from_capture() {
+        // 08 03 a6 01 c8 82 d2 … -> the purple accent light (0xa6).
+        assert_eq!(
+            parse(&unhex("0803a601c882d200000000")),
+            Some((0xa6, Sample::Rgb([0xc8, 0x82, 0xd2])))
+        );
+        // A single-value 08 03 record (one non-zero, padded) is NOT read as color.
+        assert_eq!(parse(&unhex("08034f0023000000000000")), None);
+        let mut reg = Registry::default();
+        reg.name(0xa6, "Accent light");
+        let out = render_status(&[reg.resolve(0xa6, Sample::Rgb([0xc8, 0x82, 0xd2]))]);
+        assert!(out.contains("Lights") && out.contains("#c882d2"), "{out}");
     }
 
     #[test]
