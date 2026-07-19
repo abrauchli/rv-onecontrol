@@ -295,13 +295,16 @@ fn discover_gateway(fix: bool) -> Option<String> {
             );
             return None;
         }
-        eprintln!("       Add a link route (it's on-link, NOT behind your router):");
-        eprintln!("         sudo ip route add {cap_net}.0/24 dev {iface}");
+        let conn = ssid.as_deref().unwrap_or("<SSID>");
+        eprintln!("       Add a route on this interface (it's on-link, NOT behind your router):");
+        eprintln!("         temporary:  sudo ip route add {cap_net}.0/24 dev {iface}");
+        eprintln!("         permanent:  sudo nmcli connection modify \"{conn}\" +ipv4.routes \"{cap_net}.0/24\"");
+        eprintln!("                     (then reconnect, or: sudo nmcli connection up \"{conn}\")");
         eprintln!(
-            "         onecontrol --addr {}:{PORT} status",
+            "       then: onecontrol --addr {}:{PORT} status",
             discover::CAPTURE_GATEWAY
         );
-        eprintln!("       …or `onecontrol discover --fix` to add it for you (uses sudo).");
+        eprintln!("       (or `onecontrol discover --fix` to add the temporary route for you.)");
     }
     None
 }
