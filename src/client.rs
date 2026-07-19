@@ -10,6 +10,10 @@ use crate::protocol::{self, Device};
 /// Default gateway endpoint observed in the capture.
 pub const DEFAULT_ADDR: &str = "192.168.1.1:6969";
 
+/// Result of [`Client::observe`]: the session command bus id (if learned) and
+/// the latest RGB color reported per device id.
+pub type Session = (Option<u8>, std::collections::BTreeMap<u8, [u8; 3]>);
+
 pub struct Client {
     stream: TcpStream,
     decoder: Decoder,
@@ -64,6 +68,34 @@ impl Client {
     /// Put an RGB light into animated rainbow mode.
     pub fn set_rainbow(&mut self, bus: u8, device: u8) -> io::Result<()> {
         self.send_wire(&protocol::set_rainbow_wire(bus, device))
+    }
+
+    /// One pass over the stream that captures both the session command **bus
+    /// id** (see [`Self::discover_bus_id`]) and the latest RGB color reported
+    /// for each device (`08 03 <id> <mode> <r> <g> <b>`). Used to prime a
+    /// command: we need the bus to address it, and the current color to
+    /// implement on/off/brightness on an RGB light.
+    pub fn observe(&mut self, dur: Duration) -> io::Result<Session> {
+        let mut counts: std::collections::HashMap<u8, u32> = std::collections::HashMap::new();
+        let mut colors: std::collections::BTreeMap<u8, [u8; 3]> = std::collections::BTreeMap::new();
+        self.read_payloads_for(dur, |p| {
+            if p.len() >= 6
+                && (p[1] == protocol::FLAG || p[1] == protocol::FLAG_LEGACY)
+                && p[3] != 0x4a
+                && p[3] != 0x35
+                && (p[4] == 0x11 || p[4] == 0x31)
+            {
+                *counts.entry(p[2]).or_default() += 1;
+            }
+            if let Some((id, crate::status::Sample::Rgb(rgb))) = crate::status::parse(p) {
+                colors.insert(id, rgb);
+            }
+        })?;
+        let bus = counts
+            .into_iter()
+            .max_by_key(|&(_, n)| n)
+            .map(|(status_bus, _)| status_bus.wrapping_add(2));
+        Ok((bus, colors))
     }
 
     /// Learn the current session's command **bus id** (command byte 3) by

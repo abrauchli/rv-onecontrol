@@ -147,26 +147,37 @@ under Tanks (at 0 %) instead of as an off switch.
 
 ### Trigger actions
 
-```sh
-onecontrol on pump
-onecontrol off heater
-onecontrol on lights                  # both light channels
-onecontrol on 0x4d                    # a device id you discovered
-```
-
-### RGB accent lights
-
-The accent/ambient RGB light (device `0xa6` on the reference coach) takes a solid
-color or animated rainbow. Colors are `RRGGBB` hex:
+One `set` command covers every device — plain switches take `on`/`off`, RGB
+lights take all of it:
 
 ```sh
-onecontrol color 0xa6 c882d2          # solid purple
-onecontrol color 0xa6 '#a15e00'       # amber (leading # ok)
-onecontrol rainbow 0xa6               # animated rainbow mode
+onecontrol set <device> on|off|rainbow|<0-100>|#RRGGBB
 ```
 
-This is derived from a capture where those exact commands were echoed back in
-telemetry (see `docs/PROTOCOL.md`), but hasn't been confirmed live yet.
+```sh
+onecontrol set pump on
+onecontrol set heater off
+onecontrol set lights on               # both light channels
+onecontrol set 0xa6 '#c882d2'          # solid purple (leading # optional)
+onecontrol set 0xa6 rainbow            # animated rainbow
+onecontrol set 0xa6 75                 # 75% brightness
+onecontrol set 0xa6 on                 # on (restores its color)
+onecontrol set 0xa6 off                # off
+```
+
+`on`/`off` also exist as shortcuts: `onecontrol on lights`, `onecontrol off 0xa6`.
+
+The tool figures out whether a device is a colorable light (from the live stream
+or the built-in registry) and routes accordingly:
+
+- **switch** → `on`/`off` send the on/off command; color/brightness don't apply.
+- **RGB light** → `#RRGGBB` sets a solid color and `rainbow` animates (both
+  verified against telemetry echoes, see `docs/PROTOCOL.md`); `on` re-asserts the
+  current color, `off` sets it black.
+- **brightness `0-100`** on an RGB light scales its color. There is no separate
+  brightness command in the protocol (dimming an RGB strip *is* scaling its
+  output), so the level is applied hue-preserving and absolute — `100` is the
+  shown hue at full, `0` is off. This part is inferred, not yet confirmed live.
 
 > **Per-session bus id.** Commands carry a byte (the old "DeviceTableId") that the
 > gateway **reassigns every session** — it was `0xd6` in one capture and `0x2a`

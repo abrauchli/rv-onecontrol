@@ -298,6 +298,17 @@ Confirmed input→output against telemetry echoes (`08 03 a6 <mode> <RGB> …`):
 
 Implemented as `set_rgb_wire` / `set_rainbow_wire`, pinned in `tests/protocol.rs`.
 
+**Brightness / on / off.** No absolute-brightness command was ever seen on the
+wire for the RGB light: the "dim" in this capture was a momentary *hold* on a
+separate dimmable device (`0xe9`, relative), and the tail with the final
+brightness/purple was lost to CCMP drops. For a colorable light, brightness *is*
+scaling the RGB output, so the CLI implements `set <id> 0-100` by scaling the
+current color (hue-preserving, absolute), `on` by re-asserting the color, and
+`off` by setting `000000`. The decompiled app confirms the field semantics
+(`RgbLightMode` 1 = solid, 8 = rainbow; RGB at bytes 6–8; rainbow interval/
+auto-off in bytes 7–8) but its BLE `MyRvLinkCommand` framing differs from the TCP
+wire, so the wire capture stays authoritative for the exact bytes.
+
 ### The Level-Up leveler — devices `0x9c` and `0xe1`
 
 Opening the leveler screen makes the gateway **mirror the panel's LCD** as text

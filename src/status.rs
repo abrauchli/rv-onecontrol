@@ -87,6 +87,8 @@ impl Default for Registry {
             (0x60, "Tank (0x60)", Kind::Tank),
             (0x7c, "Battery", Kind::Battery),
             (0xa6, "Accent light", Kind::Light),
+            (0x9c, "Leveler", Kind::Unknown),
+            (0xe1, "Leveler tilt", Kind::Unknown),
         ] {
             map.insert(id, (name.to_string(), kind));
         }
@@ -101,6 +103,12 @@ impl Registry {
         let kind = self.map.get(&id).map(|(_, k)| *k).unwrap_or(Kind::Unknown);
         let kind = infer_kind(label).unwrap_or(kind);
         self.map.insert(id, (label.to_string(), kind));
+    }
+
+    /// Whether this id is a known RGB/colorable light (drives on/off/brightness
+    /// via color commands rather than a switch command).
+    pub fn is_light(&self, id: u8) -> bool {
+        self.map.get(&id).map(|(_, k)| *k) == Some(Kind::Light)
     }
 
     fn lookup(&self, id: u8) -> (String, Kind) {

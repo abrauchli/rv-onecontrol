@@ -40,22 +40,21 @@ enum Command {
         #[arg(long = "name", value_name = "0xNN=Label")]
         names: Vec<String>,
     },
-    /// Turn a device on. NAME: lights|light1|light2|pump|heater|0xNN
+    /// Set a device: on|off|rainbow|<0-100 brightness>|#RRGGBB color.
+    ///
+    /// Works for plain switches (on|off) and RGB lights (all of them):
+    ///   set lights on            set 0xa6 rainbow
+    ///   set 0xa6 off             set 0xa6 75          set 0xa6 '#c882d2'
+    Set {
+        /// Device: lights|light1|light2|pump|heater|0xNN.
+        device: String,
+        /// Action: on|off|rainbow|<0-100>|#RRGGBB (or bare RRGGBB).
+        action: String,
+    },
+    /// Turn a device on (shortcut for `set <name> on`; RGB-aware).
     On { name: String },
-    /// Turn a device off.
+    /// Turn a device off (shortcut for `set <name> off`; RGB-aware).
     Off { name: String },
-    /// Set an RGB light to a solid color: `color 0xa6 c882d2` (RRGGBB hex).
-    Color {
-        /// RGB light device id (e.g. 0xa6 for the accent light).
-        id: String,
-        /// Color as RRGGBB hex (e.g. c882d2, or #c882d2).
-        rgb: String,
-    },
-    /// Put an RGB light into animated rainbow mode: `rainbow 0xa6`.
-    Rainbow {
-        /// RGB light device id.
-        id: String,
-    },
     /// Save a persistent label for a device id: `name 0x79 Fuel`.
     Name { id: String, label: String },
     /// Find the OneControl gateway on the current network.
@@ -123,10 +122,15 @@ fn main() -> ExitCode {
 impl Cli {
     fn run(&self) -> io::Result<ExitCode> {
         match &self.cmd {
-            Command::On { name } => self.set(name, true),
-            Command::Off { name } => self.set(name, false),
-            Command::Color { id, rgb } => self.color(id, rgb),
-            Command::Rainbow { id } => self.rainbow(id),
+            Command::On { name } => self.apply(name, &Action::On),
+            Command::Off { name } => self.apply(name, &Action::Off),
+            Command::Set { device, action } => match Action::parse(action) {
+                Some(a) => self.apply(device, &a),
+                None => {
+                    eprintln!("bad action '{action}' (expected on|off|rainbow|0-100|#RRGGBB)");
+                    Ok(ExitCode::FAILURE)
+                }
+            },
             Command::Name { id, label } => {
                 let Some((id, _)) = config::parse_line(&format!("{id}={label}")) else {
                     eprintln!("bad id '{id}' (expected 0xNN or decimal)");
@@ -205,48 +209,74 @@ impl Cli {
         Client::connect(self.addr()?)
     }
 
-    fn set(&self, name: &str, on: bool) -> io::Result<ExitCode> {
-        let Some(devices) = device_by_name(name) else {
-            eprintln!("unknown device '{name}' (try: lights, pump, heater, or 0xNN)");
+    /// Apply an action to a device (name or `0xNN`). Colorable lights get
+    /// on/off/brightness/color/rainbow; plain switches get on/off.
+    fn apply(&self, device: &str, action: &Action) -> io::Result<ExitCode> {
+        let Some(devices) = device_by_name(device) else {
+            eprintln!("unknown device '{device}' (try: lights, pump, heater, or 0xNN)");
             return Ok(ExitCode::FAILURE);
         };
         let mut c = self.connect()?;
-        let bus = resolve_bus(&mut c);
-        for d in devices {
-            c.set_state_bus(bus, d, on)?;
-            println!("{} -> {}", d.name, if on { "ON" } else { "OFF" });
+        // One observe pass gives us the session bus id and each device's current
+        // color (to drive on/off/brightness on an RGB light).
+        let (bus, colors) = c.observe(Duration::from_millis(2500))?;
+        let bus = bus.unwrap_or_else(|| {
+            eprintln!(
+                "bus:   0x{:02x} (default — no status seen to auto-detect)",
+                protocol::DEFAULT_DEVICE_TABLE_ID
+            );
+            protocol::DEFAULT_DEVICE_TABLE_ID
+        });
+        if !colors.is_empty() {
+            eprintln!("bus:   0x{bus:02x} (discovered)");
         }
-        Ok(ExitCode::SUCCESS)
-    }
-
-    fn color(&self, id: &str, rgb: &str) -> io::Result<ExitCode> {
-        let Some(id) = parse_u8(id) else {
-            eprintln!("bad device id '{id}' (expected 0xNN or decimal)");
-            return Ok(ExitCode::FAILURE);
-        };
-        let Some(rgb) = parse_rgb(rgb) else {
-            eprintln!("bad color '{rgb}' (expected RRGGBB hex, e.g. c882d2)");
-            return Ok(ExitCode::FAILURE);
-        };
-        let mut c = self.connect()?;
-        let bus = resolve_bus(&mut c);
-        c.set_rgb(bus, id, rgb)?;
-        println!(
-            "0x{id:02x} -> #{:02x}{:02x}{:02x}",
-            rgb[0], rgb[1], rgb[2]
-        );
-        Ok(ExitCode::SUCCESS)
-    }
-
-    fn rainbow(&self, id: &str) -> io::Result<ExitCode> {
-        let Some(id) = parse_u8(id) else {
-            eprintln!("bad device id '{id}' (expected 0xNN or decimal)");
-            return Ok(ExitCode::FAILURE);
-        };
-        let mut c = self.connect()?;
-        let bus = resolve_bus(&mut c);
-        c.set_rainbow(bus, id)?;
-        println!("0x{id:02x} -> rainbow");
+        let reg = Registry::default();
+        for d in devices {
+            let is_rgb = colors.contains_key(&d.id) || reg.is_light(d.id);
+            match action {
+                Action::On if is_rgb => {
+                    // Re-assert the current color (or white if off/unknown) so
+                    // the exact hue is preserved — "on" shouldn't recolor it.
+                    let rgb = colors.get(&d.id).copied().filter(nonzero).unwrap_or(WHITE);
+                    c.set_rgb(bus, d.id, rgb)?;
+                    println!("0x{:02x} -> ON #{}", d.id, hexcolor(rgb));
+                }
+                Action::Off if is_rgb => {
+                    c.set_rgb(bus, d.id, [0, 0, 0])?;
+                    println!("0x{:02x} -> OFF", d.id);
+                }
+                Action::On => {
+                    c.set_state_bus(bus, d, true)?;
+                    println!("{} -> ON", d.name);
+                }
+                Action::Off => {
+                    c.set_state_bus(bus, d, false)?;
+                    println!("{} -> OFF", d.name);
+                }
+                Action::Rainbow => {
+                    c.set_rainbow(bus, d.id)?;
+                    println!("0x{:02x} -> rainbow", d.id);
+                }
+                Action::Color(rgb) => {
+                    c.set_rgb(bus, d.id, *rgb)?;
+                    println!("0x{:02x} -> #{}", d.id, hexcolor(*rgb));
+                }
+                Action::Brightness(pct) => {
+                    // No absolute-brightness command was ever captured; for a
+                    // colorable light, brightness *is* scaling its RGB output.
+                    // Take the current hue at full brightness and scale it, so
+                    // 0-100 is absolute and hue-preserving.
+                    let base = colors
+                        .get(&d.id)
+                        .copied()
+                        .and_then(full_hue)
+                        .unwrap_or(WHITE);
+                    let rgb = scale(base, *pct);
+                    c.set_rgb(bus, d.id, rgb)?;
+                    println!("0x{:02x} -> {pct}% #{}", d.id, hexcolor(rgb));
+                }
+            }
+        }
         Ok(ExitCode::SUCCESS)
     }
 
@@ -409,29 +439,59 @@ fn wifi(action: &Option<WifiAction>) -> io::Result<ExitCode> {
     }
 }
 
-/// Discover the session's command bus id by watching the gateway's status
-/// broadcasts; fall back to the reference default if none is seen in time.
-fn resolve_bus(c: &mut Client) -> u8 {
-    match c.discover_bus_id(Duration::from_millis(2500)) {
-        Ok(Some(bus)) => {
-            eprintln!("bus:   0x{bus:02x} (discovered)");
-            bus
-        }
-        _ => {
-            let bus = protocol::DEFAULT_DEVICE_TABLE_ID;
-            eprintln!("bus:   0x{bus:02x} (default — no status seen to auto-detect; use --addr and retry if ignored)");
-            bus
+/// What to do to a device. `on|off` apply to any device; the rest need an RGB
+/// light. Parsed from the `set` action argument.
+enum Action {
+    On,
+    Off,
+    Rainbow,
+    /// Brightness percentage 0-100.
+    Brightness(u8),
+    /// Solid RGB color.
+    Color([u8; 3]),
+}
+
+impl Action {
+    fn parse(s: &str) -> Option<Action> {
+        let s = s.trim();
+        match s.to_ascii_lowercase().as_str() {
+            "on" => Some(Action::On),
+            "off" => Some(Action::Off),
+            "rainbow" => Some(Action::Rainbow),
+            _ => {
+                if let Ok(pct) = s.parse::<u8>() {
+                    (pct <= 100).then_some(Action::Brightness(pct))
+                } else {
+                    parse_rgb(s).map(Action::Color)
+                }
+            }
         }
     }
 }
 
-fn parse_u8(s: &str) -> Option<u8> {
-    let s = s.trim();
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u8::from_str_radix(hex, 16).ok()
-    } else {
-        s.parse::<u8>().ok()
+const WHITE: [u8; 3] = [0xff, 0xff, 0xff];
+
+fn nonzero(rgb: &[u8; 3]) -> bool {
+    rgb.iter().any(|&c| c != 0)
+}
+
+fn hexcolor(rgb: [u8; 3]) -> String {
+    format!("{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+/// Normalize a color to full brightness (scale so the brightest channel is
+/// 255), preserving hue. Returns `None` for black. Used so brightness is an
+/// absolute 0-100 of the shown hue rather than compounding.
+fn full_hue(rgb: [u8; 3]) -> Option<[u8; 3]> {
+    let max = *rgb.iter().max().unwrap();
+    if max == 0 {
+        return None;
     }
+    Some(rgb.map(|c| ((c as u16 * 255 + max as u16 / 2) / max as u16) as u8))
+}
+
+fn scale(rgb: [u8; 3], pct: u8) -> [u8; 3] {
+    rgb.map(|c| ((c as u16 * pct as u16 + 50) / 100) as u8)
 }
 
 fn parse_rgb(s: &str) -> Option<[u8; 3]> {
@@ -465,4 +525,46 @@ fn parse_hex(s: &str) -> io::Result<Vec<u8>> {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_actions() {
+        assert!(matches!(Action::parse("on"), Some(Action::On)));
+        assert!(matches!(Action::parse("OFF"), Some(Action::Off)));
+        assert!(matches!(Action::parse("rainbow"), Some(Action::Rainbow)));
+        assert!(matches!(Action::parse("75"), Some(Action::Brightness(75))));
+        assert!(matches!(Action::parse("0"), Some(Action::Brightness(0))));
+        assert!(matches!(Action::parse("100"), Some(Action::Brightness(100))));
+        assert!(matches!(Action::parse("c882d2"), Some(Action::Color([0xc8, 0x82, 0xd2]))));
+        assert!(matches!(Action::parse("#c882d2"), Some(Action::Color([0xc8, 0x82, 0xd2]))));
+        // 101 is out of brightness range and not a color -> rejected.
+        assert!(Action::parse("101").is_none());
+        assert!(Action::parse("nope").is_none());
+    }
+
+    #[test]
+    fn brightness_is_absolute_and_hue_preserving() {
+        // c882d2 at full hue is its brightest-channel-normalized form.
+        let base = full_hue([0xc8, 0x82, 0xd2]).unwrap();
+        assert_eq!(base, [0xf3, 0x9e, 0xff]); // blue channel (d2) maxed to ff
+        // 100% of the hue == the hue; 0% == black; 50% halves each channel.
+        assert_eq!(scale(base, 100), base);
+        assert_eq!(scale(base, 0), [0, 0, 0]);
+        assert_eq!(scale(base, 50), [0x7a, 0x4f, 0x80]);
+        // Re-normalizing an already-scaled color recovers the same hue (within
+        // rounding): proves brightness doesn't compound across successive calls.
+        let recovered = full_hue(scale(base, 50)).unwrap();
+        for i in 0..3 {
+            assert!(
+                (recovered[i] as i16 - base[i] as i16).abs() <= 1,
+                "channel {i}: {recovered:?} vs {base:?}"
+            );
+        }
+        // Black has no hue to preserve.
+        assert_eq!(full_hue([0, 0, 0]), None);
+    }
 }
