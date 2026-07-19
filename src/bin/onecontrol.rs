@@ -4,10 +4,10 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use rv_onecontrol::client::{Client, DEFAULT_ADDR};
-use rv_onecontrol::frame;
+use rv_onecontrol::cobs;
 use rv_onecontrol::protocol::{self, device_by_name};
 
-/// Control a Lippert OneControl / MyRV gateway over its local WiFi (TCP 6969).
+/// Control a Lippert OneControl / MyRvLink gateway over its local WiFi (TCP 6969).
 #[derive(Parser)]
 #[command(name = "onecontrol", version, about)]
 struct Cli {
@@ -29,17 +29,22 @@ enum Command {
     On { name: String },
     /// Turn a device off.
     Off { name: String },
-    /// Send a raw, undelimited frame given as hex (checksum included).
+    /// COBS-frame and send a raw MyRvLink payload given as hex (no CRC needed).
     Raw { hex: String },
-    /// Connect and print decoded frames from the gateway for a while.
+    /// Connect and print decoded MyRvLink payloads from the gateway for a while.
     Monitor {
         /// Seconds to listen.
         #[arg(long, default_value_t = 10)]
         secs: u64,
-        /// Also send the keepalive/subscribe burst once on connect.
-        #[arg(long)]
-        keepalive: bool,
     },
+}
+
+fn hex(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for &x in b {
+        s.push_str(&format!("{x:02x}"));
+    }
+    s
 }
 
 fn set(cli: &Cli, name: &str, on: bool) -> ExitCode {
@@ -53,18 +58,13 @@ fn set(cli: &Cli, name: &str, on: bool) -> ExitCode {
 
     if cli.dry_run {
         for d in &devices {
-            match protocol::set_state_wire(*d, on) {
-                Ok(w) => println!(
-                    "{} {} -> {}",
-                    d.name,
-                    if on { "on" } else { "off" },
-                    hex(&w)
-                ),
-                Err(e) => {
-                    eprintln!("cannot encode frame for {}: {e}", d.name);
-                    return ExitCode::FAILURE;
-                }
-            }
+            let wire = protocol::set_state_wire(*d, on);
+            println!(
+                "{} {} -> {}",
+                d.name,
+                if on { "on" } else { "off" },
+                hex(&wire)
+            );
         }
         return ExitCode::SUCCESS;
     }
@@ -91,30 +91,19 @@ fn main() -> ExitCode {
     match &cli.cmd {
         Command::On { name } => set(&cli, name, true),
         Command::Off { name } => set(&cli, name, false),
-        Command::Raw { hex } => {
-            let bytes = match decode_hex(hex) {
+        Command::Raw { hex: h } => {
+            let payload = match decode_hex(h) {
                 Ok(b) => b,
                 Err(e) => {
                     eprintln!("bad hex: {e}");
                     return ExitCode::FAILURE;
                 }
             };
-            let wire = match frame::encode(&bytes) {
-                Ok(w) => w,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::FAILURE;
-                }
-            };
             if cli.dry_run {
-                println!("{}", hex_str(&wire));
+                println!("{}", hex(&cobs::encode(&payload)));
                 return ExitCode::SUCCESS;
             }
-            match Client::connect(&cli.addr).and_then(|mut c| {
-                // raw goes out via the public API by reusing set path is awkward;
-                // send through a tiny helper instead.
-                c.set_state_raw(&bytes)
-            }) {
+            match Client::connect(&cli.addr).and_then(|mut c| c.send_payload(&payload)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("{e}");
@@ -122,7 +111,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::Monitor { secs, keepalive } => {
+        Command::Monitor { secs } => {
             let mut client = match Client::connect(&cli.addr) {
                 Ok(c) => c,
                 Err(e) => {
@@ -130,13 +119,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            if *keepalive {
-                if let Err(e) = client.send_keepalive() {
-                    eprintln!("keepalive: {e}");
-                }
-            }
-            let r = client.read_frames_for(Duration::from_secs(*secs), |f| {
-                println!("{}", hex(f));
+            let r = client.read_payloads_for(Duration::from_secs(*secs), |p| {
+                println!("{}", hex(p));
             });
             if let Err(e) = r {
                 eprintln!("read: {e}");
@@ -145,18 +129,6 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
     }
-}
-
-fn hex(b: &[u8]) -> String {
-    hex_str(b)
-}
-
-fn hex_str(b: &[u8]) -> String {
-    let mut s = String::with_capacity(b.len() * 2);
-    for &x in b {
-        s.push_str(&format!("{x:02x}"));
-    }
-    s
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {

@@ -1,38 +1,46 @@
-//! Regression tests pinning the recovered protocol to the exact bytes observed
-//! in the reference packet capture
-//! (`onecontrol_lights_onoff_waterpump_onoff_waterheater_onoff.pcapng`).
+//! Regression tests pinning the recovered transport + command to the exact
+//! bytes observed in the reference packet capture
+//! (`onecontrol_lights_onoff_waterpump_onoff_waterheater_onoff.pcapng`), and
+//! cross-checked against the decompiled app (OneControl 6.6.2).
 
+use rv_onecontrol::cobs::{self, Decoder};
 use rv_onecontrol::crc::crc8;
-use rv_onecontrol::frame::{self, Decoder};
 use rv_onecontrol::protocol::{
-    set_state_frame, Device, LIGHT_CH1, LIGHT_CH2, WATER_HEATER, WATER_PUMP,
+    set_state_payload, set_state_wire, Device, DEFAULT_DEVICE_TABLE_ID, LIGHT_CH1, LIGHT_CH2,
+    WATER_HEATER, WATER_PUMP,
 };
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Every `44 01` command frame captured, with the action it produced.
-/// (device, on?, full frame incl. checksum)
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Every device command captured: (device, on?, full COBS wire frame incl. the
+/// 0x00 start/end delimiters).
 const CAPTURED: &[(Device, bool, &str)] = &[
-    (LIGHT_CH1, true, "440180d667028380"),     // lights on
-    (LIGHT_CH2, true, "440180d6700283b0"),     // lights on
-    (LIGHT_CH1, false, "440180d667028062"),    // lights off
-    (LIGHT_CH2, false, "440180d670028052"),    // lights off
-    (WATER_PUMP, true, "440180d6d40283d8"),    // pump on
-    (WATER_PUMP, false, "440180d6d402803a"),   // pump off
-    (WATER_HEATER, false, "440180d64d02809c"), // heater off
-    (WATER_HEATER, true, "440180d64d02837e"),  // heater on
+    (LIGHT_CH1, true, "00440180d66702838000"),
+    (LIGHT_CH2, true, "00440180d6700283b000"),
+    (LIGHT_CH1, false, "00440180d66702806200"),
+    (LIGHT_CH2, false, "00440180d67002805200"),
+    (WATER_PUMP, true, "00440180d6d40283d800"),
+    (WATER_PUMP, false, "00440180d6d402803a00"),
+    (WATER_HEATER, false, "00440180d64d02809c00"),
+    (WATER_HEATER, true, "00440180d64d02837e00"),
 ];
 
 #[test]
-fn synthesized_commands_match_capture() {
-    for (dev, on, expected) in CAPTURED {
-        let frame = set_state_frame(*dev, *on);
+fn set_state_wire_matches_capture() {
+    for (dev, on, wire) in CAPTURED {
         assert_eq!(
-            hex(&frame),
-            *expected,
-            "mismatch for {} {}",
+            hex(&set_state_wire(*dev, *on)),
+            *wire,
+            "{} {}",
             dev.name,
             if *on { "on" } else { "off" }
         );
@@ -40,46 +48,46 @@ fn synthesized_commands_match_capture() {
 }
 
 #[test]
-fn crc_reproduces_capture_trailers() {
-    for (_, _, expected) in CAPTURED {
-        let bytes = hexdecode(expected);
-        let (body, trailer) = bytes.split_at(bytes.len() - 1);
-        assert_eq!(crc8(body), trailer[0], "crc for {expected}");
+fn payloads_decode_to_expected_shape() {
+    // Payload is 01 80 <tableId> <devid> 00 <state>.
+    let p = set_state_payload(DEFAULT_DEVICE_TABLE_ID, WATER_PUMP, true);
+    assert_eq!(hex(&p), "0180d6d40083");
+}
+
+#[test]
+fn cobs_round_trips_every_command() {
+    for (dev, on, wire) in CAPTURED {
+        let payload = set_state_payload(DEFAULT_DEVICE_TABLE_ID, *dev, *on);
+        // encode == captured wire
+        assert_eq!(hex(&cobs::encode(&payload)), *wire);
+        // decode(wire) == payload
+        let mut d = Decoder::new();
+        let frames = d.push(&unhex(wire));
+        assert_eq!(frames.len(), 1, "expected one frame from {wire}");
+        assert_eq!(frames[0], payload);
     }
 }
 
 #[test]
-fn wire_framing_brackets_with_delimiter() {
-    let wire = frame::encode(&hexdecode("440180d667028380")).unwrap();
-    assert_eq!(hex(&wire), "00440180d66702838000");
+fn crc8_seed_and_a_known_frame() {
+    // CRC-8 seed is 0x55; empty buffer yields the seed.
+    assert_eq!(crc8(&[]), 0x55);
+    // Payload for "pump on" has CRC 0xd8 (the byte before the trailing delim).
+    assert_eq!(crc8(&unhex("0180d6d40083")), 0xd8);
 }
 
 #[test]
-fn decoder_reassembles_split_stream() {
-    // A real capture segment carrying five keepalive frames back to back.
-    let seg = hexdecode(
-        "004301063501d5000041084135081c46e33440754789000043080235432e3516810201630000c30401354001600000400303359a00",
-    );
+fn decoder_handles_back_to_back_and_split_frames() {
+    // Two commands concatenated, fed in awkward chunks.
+    let mut stream = Vec::new();
+    stream.extend(unhex("00440180d6d40283d800"));
+    stream.extend(unhex("00440180d6d402803a00"));
     let mut d = Decoder::new();
-    // Feed it in two arbitrary chunks to exercise buffering.
-    let mut frames = d.push(&seg[..30]);
-    frames.extend(d.push(&seg[30..]));
-    let got: Vec<String> = frames.iter().map(|f| hex(f)).collect();
-    assert_eq!(
-        got,
-        vec![
-            "4301063501d5",
-            "41084135081c46e33440754789",
-            "43080235432e351681020163",
-            "c3040135400160",
-            "400303359a",
-        ]
-    );
-}
-
-fn hexdecode(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-        .collect()
+    let mut got = Vec::new();
+    for chunk in stream.chunks(3) {
+        got.extend(d.push(chunk));
+    }
+    assert_eq!(got.len(), 2);
+    assert_eq!(hex(&got[0]), "0180d6d40083"); // pump on
+    assert_eq!(hex(&got[1]), "0180d6d40080"); // pump off
 }

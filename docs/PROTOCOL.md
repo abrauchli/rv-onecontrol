@@ -5,6 +5,13 @@ Wi-Fi packet capture. The capture recorded: launching the app, then from the app
 turning lights on and off, the water pump on and off, and the water heater off
 and on again.
 
+> **Note:** the framing/checksum described below were later confirmed and
+> superseded by decompiling the official app — the transport is a custom **COBS**
+> variant with a **CRC-8** (seed `0x55`) trailer. See `APP-INTERNALS.md` for the
+> authoritative spec (and `src/cobs.rs` / `src/crc.rs` for the implementation).
+> This file is kept as the capture-derived analysis and the device/telemetry
+> object model, which remain accurate.
+
 ## Capture & decryption
 
 - Source: `onecontrol_lights_onoff_waterpump_onoff_waterheater_onoff.pcapng`,

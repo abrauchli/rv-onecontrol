@@ -1,10 +1,10 @@
-//! Blocking TCP client for the OneControl gateway.
+//! Blocking TCP client for the OneControl / MyRvLink gateway.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use crate::frame::{self, Decoder};
+use crate::cobs::{self, Decoder};
 use crate::protocol::{self, Device};
 
 /// Default gateway endpoint observed in the capture.
@@ -26,42 +26,28 @@ impl Client {
         })
     }
 
-    /// Send an already-delimited byte buffer.
     fn send_wire(&mut self, wire: &[u8]) -> io::Result<()> {
         self.stream.write_all(wire)?;
         self.stream.flush()
     }
 
-    /// Send one keepalive/subscribe burst (all frames the app repeats).
-    pub fn send_keepalive(&mut self) -> io::Result<()> {
-        for f in protocol::KEEPALIVE_FRAMES {
-            let wire = frame::encode(f).expect("keepalive frames are delimiter-free");
-            self.send_wire(&wire)?;
-        }
-        Ok(())
+    /// Send a raw MyRvLink payload (without CRC/framing — this adds both).
+    pub fn send_payload(&mut self, payload: &[u8]) -> io::Result<()> {
+        self.send_wire(&cobs::encode(payload))
     }
 
-    /// Send a raw, undelimited frame (checksum included). The delimiter
-    /// wrapping is added here.
-    pub fn set_state_raw(&mut self, raw_frame: &[u8]) -> io::Result<()> {
-        let wire =
-            frame::encode(raw_frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        self.send_wire(&wire)
-    }
-
-    /// Set a device on or off.
+    /// Set a device on or off (default device table id).
     pub fn set_state(&mut self, device: Device, on: bool) -> io::Result<()> {
-        let wire = protocol::set_state_wire(device, on)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        self.send_wire(&wire)
+        self.send_wire(&protocol::set_state_wire(device, on))
     }
 
-    /// Read for `dur`, invoking `on_frame` for every complete frame received.
-    /// Useful for `monitor` and for discovering device ids / the control handle.
-    pub fn read_frames_for<F: FnMut(&[u8])>(
+    /// Read for `dur`, invoking `on_payload` for every complete, CRC-valid
+    /// MyRvLink payload received. Useful for `monitor` and for discovering
+    /// device ids / the device table id.
+    pub fn read_payloads_for<F: FnMut(&[u8])>(
         &mut self,
         dur: Duration,
-        mut on_frame: F,
+        mut on_payload: F,
     ) -> io::Result<()> {
         self.stream
             .set_read_timeout(Some(Duration::from_millis(250)))?;
@@ -71,8 +57,8 @@ impl Client {
             match self.stream.read(&mut buf) {
                 Ok(0) => break, // connection closed
                 Ok(n) => {
-                    for f in self.decoder.push(&buf[..n]) {
-                        on_frame(&f);
+                    for p in self.decoder.push(&buf[..n]) {
+                        on_payload(&p);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,

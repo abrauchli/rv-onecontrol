@@ -72,34 +72,69 @@ heater id `0x4d` to `ELECTRIC_WATER_HEATER`, and the light ids `0x67`/`0x70` to
 
 ## Cross-checks against our capture
 
-- **Command frame**: `MyRvLink` has `MyRvLinkCommand`, `ClientCommandId`,
-  `CommandType`, `DeviceCommandByteIndex`, `CommandPayloadIndex` — consistent
-  with our `44 01 … <id> 02 <state> <crc>` "device command" message.
-- **Checksums**: the app uses **CRC-32** (`Crc32`, `Crc32Le`) for *block /
-  firmware* transfers (`DeviceBlockWrite … Crc`). That's a different message
-  class from the small device-command frames, whose trailer we recovered as
-  CRC-8. Both coexist in MyRvLink.
+- **Command frame**: the captured `44 01 … <id> 02 <state> <crc>` bytes are the
+  **COBS-encoded** form of the 6-byte payload `01 80 d6 <id> 00 <state>` (the
+  `44`, `02`, and trailing byte are COBS code bytes + CRC, not payload). See the
+  Transport section — the ported decoder recovers the payload exactly.
+- **Checksums**: our black-box "CRC-8 over the raw frame" was a lucky fit; the
+  real checksum is CRC-8 (seed `0x55`) over the *payload*, inside COBS. The
+  `CRC-32` (`Crc32`, `Crc32Le`) in the code is a separate checksum for
+  block/firmware transfers only.
 - **Part numbers**: `CanSoftwarePartNumber` == the `5G…` strings — confirmed.
 - **Tank level**: level is a percentage; the app buckets by sender resolution
   (matches the 33 %/11 % stepping) — consistent with our `0501` finding.
 
-## What this changes for the RE
+## Transport (decompiled — definitive)
 
-The protocol is fully implemented in **readable C#** in the APK. The fastest way
-to finish decoding (exact record byte-offsets, the `FunctionName` enum's numeric
-values, the command opcodes, the CRC-8 parameters, and whether the `80 d6`
-handle is session-assigned) is to **decompile these assemblies** rather than
-keep inferring from captures:
+The assemblies were decompiled with `ilspycmd`. The transport is
+`IDS.Portable.Common.COBS.CobsStream`, used by both the Wi-Fi and BLE paths:
 
-1. Extract assemblies from `libassemblies.arm64-v8a.blob.so` (LZ4 `XALZ`
-   blocks). Script: `analysis/extract_dlls.py`.
-2. Decompile with **ILSpy / `ilspycmd`** or **dnSpyEx** on a machine with the
-   .NET SDK (not available on this box — no `dotnet`/`mono`/`ilspy` here, so we
-   only did metadata/string extraction).
-3. Read `OneControl.Direct.MyRvLink.dll` (`MyRvLinkCommand`, the command
-   factory, the device-table decoder) and `IDS.Core.IDS_CAN[.Descriptors].dll`
-   (`FunctionName`/`CanDeviceType` enums with values).
+- **Framing: a custom COBS variant**, `CobsEncoder(prependStartFrame: true,
+  useCrc: true, frameByte: 0x00, numDataBits: 6)`. It is *not* standard COBS.
+  Each code byte packs two counts with `numDataBits = 6`: the low 6 bits are the
+  number of literal (non-zero) bytes that follow, and each `0x40` above that is
+  one `0x00` byte emitted after them (zero run-length). A frame is `0x00`
+  (start) `<code><data>…` `0x00` (end). **This is how a `0x00` sensor value —
+  e.g. an empty tank — is carried without colliding with the delimiter**, which
+  was our previous open blocker.
+- **Trailer: CRC-8**, table-driven, **seed `0x55`**, `crc = TABLE[crc ^ byte]`
+  (from `IDS.Portable.Common.Crc8`). The last decoded byte is this CRC over the
+  payload. (The `CRC-32` in the code is a *separate* checksum used only for
+  block/firmware transfers, not per-frame.)
 
-Priority targets: the `FunctionName` enum values (id→label map), the device-table
-record layout (the `*Index` constants), and the command builder (confirms our
-frame + reveals dimming and other device commands).
+Ports of both live in this crate: `src/crc.rs` and `src/cobs.rs`. Feeding the
+capture's phone→gateway stream through the ported decoder yields **901 payloads,
+all CRC-valid**, and re-encoding reproduces every captured wire frame
+byte-for-byte (`tests/protocol.rs`, `analysis/cobs_decode.py`).
+
+### Decoded device command
+
+Our captured on/off wire frames decode to a 6-byte payload:
+
+```
+01 80 d6 <device-id> 00 <state>        state: 0x83 = on, 0x80 = off (low bit)
+```
+
+`0xd6` is the `DeviceTableId` (identifies the loaded device table — stable per
+table, reassigned on reload). `MyRvLinkCommandType` (byte-level command opcodes)
+is a full enum in `MyRvLinkCommand`: `GetDevices=1`, `GetDevicesMetadata=2`,
+`RenameDevice=4`, `ActionSwitch=64`, `ActionMovement=65` (slides/awnings/jacks),
+`ActionDimmable=67`, `ActionRgb=68`, `ActionHvac=69`, `Crli*` (live telemetry
+subscription) `84–90`, `GetFirmwareInformation=96`, etc. — the roadmap for
+supporting dimming and other device classes.
+
+## What's left
+
+The transport, CRC, command frame, and device vocabulary are now fully known.
+Remaining, and best answered from these same decompiled sources:
+
+- The device-table record byte layout (the `Can*Index` constants in `MyRvLink`)
+  — to parse the enumeration and build a live id→`FunctionName`→label map.
+- The `ActionDimmable` / `ActionMovement` / `ActionHvac` payloads — to control
+  dimming, slides, awnings, jacks, and climate.
+- How `DeviceTableId` is obtained/refreshed (from `GetDevices`), to make
+  commands robust across table reloads.
+
+Decompiled C# is under `analysis/` targets; the key files are
+`OneControl.Direct.MyRvLink.dll`, `IDS.Core.IDS_CAN[.Descriptors].dll`, and
+`IDS.Portable.Common.dll` (COBS/CRC).

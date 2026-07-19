@@ -1,34 +1,45 @@
-//! OneControl application-layer messages.
+//! MyRvLink application-layer messages (device commands).
 //!
-//! Everything here was derived from a single decrypted packet capture of the
-//! iOS/Android app driving a `MyRV_*` gateway. Treat device ids and the
-//! control handle as **capture-specific** until confirmed live on your coach —
-//! see the crate README.
+//! The device on/off command, decoded from the capture and cross-checked
+//! against the decompiled app, is a 6-byte payload that the COBS transport
+//! ([`crate::cobs`]) frames onto the wire:
+//!
+//! ```text
+//! 01 80 d6 <device-id> 00 <state>
+//! │  │  │  │           │  └ 0x83 = ON, 0x80 = OFF  (low bit = on/off)
+//! │  │  │  │           └ constant
+//! │  │  │  └ device id (circuit id from the gateway's device table)
+//! │  │  └ DeviceTableId — identifies the loaded device table (see below)
+//! │  └ constant flag
+//! └ message class
+//! ```
+//!
+//! `crate::cobs::encode` then appends a CRC-8 and COBS-frames it, reproducing
+//! the captured wire bytes exactly (see `tests/protocol.rs`).
+//!
+//! Everything here is capture-specific until confirmed live on your coach — the
+//! device ids and especially the `DeviceTableId` come from the gateway's device
+//! enumeration. See the crate README and `docs/APP-INTERNALS.md`.
 
-use crate::crc::crc8;
-use crate::frame::{self, FrameError};
+use crate::cobs;
 
-/// Opcode of a device set-state command.
-pub const OP_SET: u8 = 0x44;
-pub const OP_SET_SUB: u8 = 0x01;
+/// Message-class / flag prefix seen on every device command (`01 80`).
+pub const COMMAND_PREFIX: [u8; 2] = [0x01, 0x80];
 
-/// The two-byte control handle seen in every command frame (`80 d6`).
-///
-/// This *may* be assigned per session during the device-discovery exchange the
-/// app performs on connect. If synthesized commands are ignored, capture your
-/// own session with `onecontrol monitor` and check the handle in the `4401`
-/// frames.
-pub const CONTROL_HANDLE: [u8; 2] = [0x80, 0xD6];
+/// `DeviceTableId` — identifies the device table the gateway loaded this
+/// session. Constant within a table, but reassigned when the table reloads, so
+/// discover yours with `onecontrol monitor` if commands are rejected. `0xd6`
+/// was the value in the reference capture.
+pub const DEFAULT_DEVICE_TABLE_ID: u8 = 0xD6;
 
-/// Observed payload state values.
+/// Observed state byte values (low bit is the actual on/off).
 pub const STATE_ON: u8 = 0x83;
 pub const STATE_OFF: u8 = 0x80;
 
 /// A controllable output, identified by its one-byte device id.
 ///
-/// The named ids below are the ones observed in the reference capture. Your
-/// coach will almost certainly differ — use [`Device::from_id`] with ids you
-/// discover via `monitor`, or the named ones as a starting point.
+/// The named ids below are from the reference capture; your coach will differ —
+/// discover ids with `monitor` and use [`Device::from_id`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Device {
     pub id: u8,
@@ -41,8 +52,7 @@ impl Device {
     }
 }
 
-/// Devices identified in the reference capture. Lighting was toggled as two
-/// channels together; `LIGHTS` is a convenience covering both.
+/// Devices identified in the reference capture. Lighting was two channels.
 pub const LIGHT_CH1: Device = Device {
     id: 0x67,
     name: "light-ch1",
@@ -80,40 +90,20 @@ fn parse_id(s: &str) -> Option<u8> {
     }
 }
 
-/// Build the raw (undelimited) command frame:
-/// `44 01 80 d6 <id> 02 <state> <crc8>`.
-pub fn set_state_frame(device: Device, on: bool) -> Vec<u8> {
-    let state = if on { STATE_ON } else { STATE_OFF };
-    let mut f = vec![
-        OP_SET,
-        OP_SET_SUB,
-        CONTROL_HANDLE[0],
-        CONTROL_HANDLE[1],
+/// Build the raw 6-byte set-state payload (before COBS framing).
+pub fn set_state_payload(table_id: u8, device: Device, on: bool) -> Vec<u8> {
+    vec![
+        COMMAND_PREFIX[0],
+        COMMAND_PREFIX[1],
+        table_id,
         device.id,
-        0x02,
-        state,
-    ];
-    let c = crc8(&f);
-    f.push(c);
-    f
+        0x00,
+        if on { STATE_ON } else { STATE_OFF },
+    ]
 }
 
-/// Build the on-the-wire, `0x00`-delimited bytes for a set-state command.
-pub fn set_state_wire(device: Device, on: bool) -> Result<Vec<u8>, FrameError> {
-    frame::encode(&set_state_frame(device, on))
+/// Build the on-the-wire, COBS+CRC-framed bytes for a set-state command using
+/// the default device table id.
+pub fn set_state_wire(device: Device, on: bool) -> Vec<u8> {
+    cobs::encode(&set_state_payload(DEFAULT_DEVICE_TABLE_ID, device, on))
 }
-
-/// The connect/keepalive frames the app repeats every few seconds. Replaying
-/// these keeps the session subscribed to status updates. They are not required
-/// merely to send a command, but a real client should send them periodically.
-pub const KEEPALIVE_FRAMES: &[&[u8]] = &[
-    &[0x43, 0x01, 0x06, 0x35, 0x01, 0xD5],
-    &[
-        0x41, 0x08, 0x41, 0x35, 0x08, 0x1C, 0x46, 0xE3, 0x34, 0x40, 0x75, 0x47, 0x89,
-    ],
-    &[
-        0x43, 0x08, 0x02, 0x35, 0x43, 0x2E, 0x35, 0x16, 0x81, 0x02, 0x01, 0x63,
-    ],
-    &[0xC3, 0x04, 0x01, 0x35, 0x40, 0x01, 0x60],
-    &[0x40, 0x03, 0x03, 0x35, 0x9A],
-];

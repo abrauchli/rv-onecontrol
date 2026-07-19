@@ -72,9 +72,9 @@ is a `0x00`-in-payload framing detail (see Open questions).
   Structure known; exact semantics per opcode not fully nailed.
 - **Battery/analog** (`4305`): `0x0d` = 13 (integer volts) is visible in the
   stable stream; the fractional part and units are not yet derived.
-- **Connect/keepalive burst**: 5 frames the app repeats every ~2–3 s, captured
-  verbatim in `protocol::KEEPALIVE_FRAMES`. Purpose (subscribe vs heartbeat)
-  assumed, not proven.
+- **Subscription/keepalive traffic**: the phone repeats a small burst every
+  ~2–3 s (the `Crli*` live-telemetry subscription channel, per the decompile).
+  Not required just to send a one-off command, so the crate no longer replays it.
 
 ## Major update: the official app is a readable spec (2026-07-18)
 
@@ -89,43 +89,47 @@ enum: `GREY_WATER_TANK`, `WATER_PUMP`, `ELECTRIC_WATER_HEATER`, `DIMMABLE_LIGHT`
 free text on the wire. The C# also confirms our command frame and shows CRC-32 is
 used for a *different* (block/firmware) message class than our CRC-8 commands.
 
-**This changes strategy**: decompiling the assemblies beats black-box capture
-work for the remaining unknowns. No `dotnet`/`mono`/`ilspy` on this box, so only
-metadata/string extraction was done here; full decompile is the next step.
+**Update (decompile done)**: `ilspycmd` was installed and the key assemblies
+decompiled. The **transport is fully solved** — a custom COBS variant + CRC-8
+(seed `0x55`), ported to `src/cobs.rs` + `src/crc.rs`, verified by decoding the
+whole capture (901 payloads, 100 % CRC-valid) and re-encoding to the exact wire
+bytes. The crate now uses the real transport. See `APP-INTERNALS.md`.
 
-## Open questions / blockers (priority order)
+## Resolved by the decompile
 
-1. **`0x00`-valued payloads / escaping.** The empty tanks (level `0x00`) collide
-   with the frame delimiter, so `05 01 03 <id> 00 …` fragments under a naive
-   split. Stream re-syncs at the next delimiter, so it hasn't hurt command
-   decoding, but **reliable status reading is blocked until we know how the
-   gateway represents an embedded `0x00`** (escape scheme? min value? per-field
-   length?). Highest-value thing to resolve. Not COBS — command frames' first
-   byte is real data and the CRC validates, which rules out standard COBS.
-2. **Is the `80 d6` control handle static or per-session?** It may be assigned
-   during the `4506`/`4408` discovery burst the app runs when a control screen
-   opens. If synthesized commands are ignored after reconnect, this is the prime
-   suspect. `protocol::CONTROL_HANDLE` is the knob.
-3. **Object-id ↔ part-number ↔ friendly-label mapping.** Needs either the app's
-   built-in table (decompile) or the cloud API response from
-   `oc-api-p01.lci1.com`.
-4. **Whether any auth/pairing precedes commands.** The captured app just opened
-   TCP and talked, but we've only seen one already-provisioned session.
+- **`0x00`-valued payloads** (old blocker #1): the transport **is** COBS (a
+  custom `numDataBits=6` zero-run-packing variant), so an embedded `0x00` — e.g.
+  an empty tank — is encoded, not lost. Our earlier "not COBS" call was wrong;
+  the code byte is not the first payload byte. Status decoding is unblocked.
+- **The `80 d6` handle** (old blocker #2): `0xd6` is the `DeviceTableId` from the
+  loaded device table (`protocol::DEFAULT_DEVICE_TABLE_ID`); `0x01 80` is a
+  message-class/flag prefix. Stable per table; reassigned on table reload.
+- **id ↔ label mapping** (old blocker #3): devices carry a `CanFunctionName`
+  enum (`FUNCTION_NAME` in `IDS.Core.IDS_CAN.Descriptors`, e.g. `WATER_PUMP=5`,
+  `FRESH_TANK=67`, `GREY_TANK=68`, `BLACK_TANK=69`, `FUEL_TANK=70`, `BATTERY=255`)
+  the app localizes. The `5G…` string is `CanSoftwarePartNumber`.
+
+## Open questions (remaining)
+
+1. **Device-table record byte layout** — to parse the `GetDevices` enumeration
+   and build a live id→`FunctionName`→label map on our side. The `Can*Index`
+   constants are in `OneControl.Direct.MyRvLink.dll`.
+2. **`ActionDimmable` / `ActionMovement` / `ActionHvac` payloads** — to control
+   dimming, slides/awnings/jacks, and climate (command types 67/65/69).
+3. **`DeviceTableId` refresh** — how the app gets/updates it from `GetDevices`,
+   to stay robust across table reloads.
+4. **Auth/pairing** — the captured app just opened TCP and talked; only one
+   already-provisioned session was seen.
 
 ## Next steps to unblock
 
-- [ ] **Decompile the app assemblies** (highest value now). On a box with the
-      .NET SDK: run `analysis/extract_dlls.py` on
-      `libassemblies.arm64-v8a.blob.so`, then `ilspycmd`/dnSpyEx on
-      `OneControl.Direct.MyRvLink.dll` + `IDS.Core.IDS_CAN[.Descriptors].dll`.
-      Extract: the `FunctionName`/`CanDeviceType` enum values (id→label map), the
-      device-table record byte layout (`*Index` constants), the command builder
-      (confirms the frame, reveals dimming + other device commands), the CRC
-      params, and the `80 d6` handle logic (settles Open question #2).
-- [ ] Capture a `monitor` session with a tank sitting at **33 % or 66 %**
-      (non-zero, non-full). Confirms the percentage model and, crucially, shows
-      how a mid-range `0x00`-free value looks vs. how `0`/embedded-zero is
-      encoded → cracks Open question #1.
+- [ ] Read the device-table decoder + `Can*Index` constants in the decompiled
+      `OneControl.Direct.MyRvLink.dll`; implement an enumeration parser + a
+      `status` subcommand (decoded tank %, battery V, on/off, with labels).
+- [ ] Read the `ActionDimmable`/`ActionMovement`/`ActionHvac` `Encode()` methods
+      and add those commands to `protocol.rs`.
+- [ ] Capture a `monitor` session with a tank at **33 % or 66 %** to confirm the
+      percentage model live on the coach.
 - [ ] Capture **two fresh app connects** (disconnect Wi-Fi, reconnect, reopen a
       control screen each time) and diff the `4506`/`4408` discovery burst and
       the `80 d6` handle across sessions → answers Open question #2.

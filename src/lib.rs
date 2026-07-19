@@ -5,13 +5,17 @@
 //!
 //! The mobile app joins the coach's `MyRV_*` WiFi network and opens a single
 //! long-lived TCP connection to the gateway on **port 6969**, over which it
-//! exchanges short `0x00`-delimited frames (a CAN/RV-C-style bus bridged to
-//! TCP). This crate implements that framing, the CRC-8 trailer, and the
-//! device set-state command, plus a small CLI (`onecontrol`).
+//! exchanges **MyRvLink** messages framed with a custom **COBS** transport
+//! (`0x00`-delimited, CRC-8 trailer). The protocol is IDS-CAN bridged to TCP.
 //!
-//! Everything here was derived from packet captures, not vendor docs. See the
-//! README for the confidence level of each piece and how to validate it on
-//! your own coach.
+//! This crate implements the COBS transport ([`cobs`]), the CRC-8 ([`crc`]),
+//! the device set-state command ([`protocol`]), a blocking TCP client
+//! ([`client`]), and a small CLI (`onecontrol`).
+//!
+//! The transport and CRC were confirmed by decompiling the official app
+//! (OneControl 6.6.2); the encoder reproduces the reference capture's frames
+//! byte-for-byte. Device ids and the `DeviceTableId` are capture-specific — see
+//! the README and `docs/APP-INTERNALS.md`.
 //!
 //! ```no_run
 //! use rv_onecontrol::{client::Client, protocol::WATER_PUMP};
@@ -22,6 +26,6 @@
 //! ```
 
 pub mod client;
+pub mod cobs;
 pub mod crc;
-pub mod frame;
 pub mod protocol;
