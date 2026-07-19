@@ -65,6 +65,9 @@ enum Command {
     Monitor {
         #[arg(long, default_value_t = 10)]
         secs: u64,
+        /// Dump raw undecoded bytes instead (captures the device table too).
+        #[arg(long)]
+        raw: bool,
     },
 }
 
@@ -135,9 +138,14 @@ impl Cli {
                 self.connect()?.send_payload(&payload)?;
                 Ok(ExitCode::SUCCESS)
             }
-            Command::Monitor { secs } => {
+            Command::Monitor { secs, raw } => {
                 let mut c = self.connect()?;
-                c.read_payloads_for(Duration::from_secs(*secs), |p| println!("{}", hex(p)))?;
+                let dur = Duration::from_secs(*secs);
+                if *raw {
+                    c.read_raw_for(dur, |b| println!("{}", hex(b)))?;
+                } else {
+                    c.read_payloads_for(dur, |p| println!("{}", hex(p)))?;
+                }
                 Ok(ExitCode::SUCCESS)
             }
         }

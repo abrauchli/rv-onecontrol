@@ -41,6 +41,30 @@ impl Client {
         self.send_wire(&protocol::set_state_wire(device, on))
     }
 
+    /// Read raw socket bytes for `dur`, invoking `on_bytes` for each chunk.
+    /// Unlike [`Self::read_payloads_for`] this does no COBS decoding, so it
+    /// captures frames the decoder would drop (e.g. the device table).
+    pub fn read_raw_for<F: FnMut(&[u8])>(
+        &mut self,
+        dur: Duration,
+        mut on_bytes: F,
+    ) -> io::Result<()> {
+        self.stream
+            .set_read_timeout(Some(Duration::from_millis(250)))?;
+        let deadline = std::time::Instant::now() + dur;
+        let mut buf = [0u8; 4096];
+        while std::time::Instant::now() < deadline {
+            match self.stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => on_bytes(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// Read for `dur`, invoking `on_payload` for every complete, CRC-valid
     /// MyRvLink payload received. Useful for `monitor` and for discovering
     /// device ids / the device table id.
