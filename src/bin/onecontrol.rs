@@ -55,6 +55,26 @@ enum Command {
     On { name: String },
     /// Turn a device off (shortcut for `set <name> off`; RGB-aware).
     Off { name: String },
+    /// Move an awning in/out for N seconds; Ctrl-C stops immediately.
+    ///
+    /// Held command: runs only while the tool sends frames, so Ctrl-C (or the
+    /// gateway's ~1 s dead-man watchdog) stops the motor. `in` (retract) is
+    /// verified from a capture; `out` (extend) is inferred and needs `--yes`.
+    ///   awning 0xf4 in 10        awning side in 8        awning 0xf4 out 5 --yes
+    Awning {
+        /// Device: awning|side|0xNN (the two patio awnings were 0xf4 and 0xe9).
+        device: String,
+        /// Direction: in (retract) or out (extend).
+        direction: InOut,
+        /// Seconds to run, e.g. 3.5 (clamped to 60).
+        secs: f64,
+        /// Override the movement code (0xNN); default in=0x04, out=0x02.
+        #[arg(long)]
+        code: Option<String>,
+        /// Confirm an unverified `out` (extend) command.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Save a persistent label for a device id: `name 0x79 Fuel`.
     Name { id: String, label: String },
     /// Find the OneControl gateway on the current network.
@@ -98,6 +118,12 @@ enum OnOff {
     Off,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum InOut {
+    In,
+    Out,
+}
+
 /// The gateway serves a single client at a time; a connected app blocks us.
 const SINGLE_CLIENT_NOTE: &str = "note:  the gateway serves one client at a time. If the OneControl app is\n       open on a phone/tablet (or another session is connected), close it and retry.";
 
@@ -124,6 +150,13 @@ impl Cli {
         match &self.cmd {
             Command::On { name } => self.apply(name, &Action::On),
             Command::Off { name } => self.apply(name, &Action::Off),
+            Command::Awning {
+                device,
+                direction,
+                secs,
+                code,
+                yes,
+            } => self.awning(device, *direction, *secs, code.as_deref(), *yes),
             Command::Set { device, action } => match Action::parse(action) {
                 Some(a) => self.apply(device, &a),
                 None => {
@@ -276,6 +309,90 @@ impl Cli {
                     println!("0x{:02x} -> {pct}% #{}", d.id, hexcolor(rgb));
                 }
             }
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+
+    /// Move an awning in/out for `secs`, holding it with the gateway's
+    /// dead-man's protocol and stopping on Ctrl-C or timeout.
+    fn awning(
+        &self,
+        device: &str,
+        direction: InOut,
+        secs: f64,
+        code_override: Option<&str>,
+        yes: bool,
+    ) -> io::Result<ExitCode> {
+        // Resolve the device: 0xNN, or the reference coach's two patio awnings.
+        let Some(dev) = (match device.to_ascii_lowercase().as_str() {
+            "awning" | "patio" => Some(0xf4),
+            "side" | "awning2" | "side-awning" => Some(0xe9),
+            other => parse_u8(other),
+        }) else {
+            eprintln!("bad awning device '{device}' (try: awning, side, or 0xNN)");
+            return Ok(ExitCode::FAILURE);
+        };
+
+        // Movement code: explicit override, else the direction default.
+        let (code, verified) = match code_override {
+            Some(s) => match parse_u8(s) {
+                Some(c) => (c, true), // user takes responsibility for an override
+                None => {
+                    eprintln!("bad --code '{s}' (expected 0xNN)");
+                    return Ok(ExitCode::FAILURE);
+                }
+            },
+            None => match direction {
+                InOut::In => (protocol::MOVE_IN, true),
+                InOut::Out => (protocol::MOVE_OUT, false),
+            },
+        };
+
+        // `out` is inferred, not captured — gate it behind --yes.
+        if matches!(direction, InOut::Out) && !verified && !yes {
+            eprintln!("refusing: awning `out` (extend) is INFERRED (code 0x{code:02x}), not confirmed");
+            eprintln!("       from any capture — extending could hit something. Re-run with --yes");
+            eprintln!("       once you're clear, or pass --code 0xNN if you've captured the value.");
+            return Ok(ExitCode::FAILURE);
+        }
+
+        let secs = secs.clamp(0.0, 60.0);
+        let dir = match direction {
+            InOut::In => "in",
+            InOut::Out => "out",
+        };
+
+        let mut c = self.connect()?;
+        let (bus, _) = c.observe(Duration::from_millis(2500))?;
+        let bus = bus.unwrap_or(protocol::DEFAULT_DEVICE_TABLE_ID);
+
+        // Ctrl-C flips the flag; run_movement sees it and stops cleanly.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = stop.clone();
+        ctrlc::set_handler(move || s2.store(true, std::sync::atomic::Ordering::SeqCst)).ok();
+
+        // Client-chosen 4-byte token (content isn't validated by the gateway).
+        let token = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos().max(1))
+            .unwrap_or(1)
+            .to_le_bytes();
+
+        eprintln!(
+            "bus:   0x{bus:02x}; awning 0x{dev:02x} {dir} (code 0x{code:02x}) for {secs:.1}s — Ctrl-C to stop"
+        );
+        let completed = c.run_movement(
+            bus,
+            dev,
+            code,
+            Duration::from_secs_f64(secs),
+            token,
+            &stop,
+        )?;
+        if completed {
+            println!("0x{dev:02x} {dir}: done ({secs:.1}s), stopped");
+        } else {
+            println!("0x{dev:02x} {dir}: stopped (interrupted)");
         }
         Ok(ExitCode::SUCCESS)
     }
@@ -492,6 +609,15 @@ fn full_hue(rgb: [u8; 3]) -> Option<[u8; 3]> {
 
 fn scale(rgb: [u8; 3], pct: u8) -> [u8; 3] {
     rgb.map(|c| ((c as u16 * pct as u16 + 50) / 100) as u8)
+}
+
+fn parse_u8(s: &str) -> Option<u8> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u8>().ok()
+    }
 }
 
 fn parse_rgb(s: &str) -> Option<[u8; 3]> {

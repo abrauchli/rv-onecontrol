@@ -299,15 +299,15 @@ Confirmed input→output against telemetry echoes (`08 03 a6 <mode> <RGB> …`):
 Implemented as `set_rgb_wire` / `set_rainbow_wire`, pinned in `tests/protocol.rs`.
 
 **Brightness / on / off.** No absolute-brightness command was ever seen on the
-wire for the RGB light: the "dim" in this capture was a momentary *hold* on a
-separate dimmable device (`0xe9`, relative), and the tail with the final
-brightness/purple was lost to CCMP drops. For a colorable light, brightness *is*
-scaling the RGB output, so the CLI implements `set <id> 0-100` by scaling the
-current color (hue-preserving, absolute), `on` by re-asserting the color, and
-`off` by setting `000000`. The decompiled app confirms the field semantics
-(`RgbLightMode` 1 = solid, 8 = rainbow; RGB at bytes 6–8; rainbow interval/
-auto-off in bytes 7–8) but its BLE `MyRvLinkCommand` framing differs from the TCP
-wire, so the wire capture stays authoritative for the exact bytes.
+wire for the RGB light: the owner's LED-dim and final brightness/purple actions
+fell in the part of the capture the wireless monitor dropped (391 bad CCMP
+frames). For a colorable light, brightness *is* scaling the RGB output, so the
+CLI implements `set <id> 0-100` by scaling the current color (hue-preserving,
+absolute), `on` by re-asserting the color, and `off` by setting `000000`. The
+decompiled app confirms the field semantics (`RgbLightMode` 1 = solid, 8 =
+rainbow; RGB at bytes 6–8; rainbow interval/auto-off in bytes 7–8) but its BLE
+`MyRvLinkCommand` framing differs from the TCP wire, so the wire capture stays
+authoritative for the exact bytes.
 
 ### The Level-Up leveler — devices `0x9c` and `0xe1`
 
@@ -323,11 +323,36 @@ Auto Retract        Manual  Info
 ```
 
 Device **`0xe1`** carries the numeric leveler telemetry (two 16-bit fields that
-tracked together as the unit moved in manual mode); exact angle scaling TBD.
-Awning-retract and LED-dim were "hold" commands: repeated `01 81 <bus> <id> 00 04`
-frames (button held) terminated by `… 00 00` (released) — device `0xf4`
-(awning) and `0xe9` (LED dim). A separate `03 81 <bus> e7 00 <2 bytes>` stream
-looks like a continuous slider (leveler/among the manual-mode controls).
+tracked together as the unit moved in manual mode); exact angle scaling TBD. A
+separate `03 81 <bus> e7 00 <2 bytes>` stream (values `02`/`04`/`05` = the
+movement enum below) is the leveler's manual-mode jog.
+
+### Movement — awnings (held commands), devices `0xf4` and `0xe9`
+
+The two patio awnings (main `0xf4`, side `0xe9`) are **held** commands: the motor
+runs only while the phone keeps sending frames, and the gateway stops it within
+~1 s of them ceasing (a dead-man's switch). Each ~0.5 s tick sends two frames —
+a **move** on the command bus and a **keepalive** on the transaction bus
+(command bus − 2) — bracketed by a begin/commit/end handshake. Retracting one
+awning (verified, `bus 0x2a`, code `0x04`):
+
+```
+begin      02 81 28 f4 42 00 04
+commit     06 81 28 f4 43 00 04 <4-byte client token>   (token content unvalidated)
+… every ~0.5 s while held …
+keepalive  02 81 28 f4 44 00 04
+move       01 81 2a f4 00 04
+… release …
+stop       01 81 2a f4 00 00
+end        02 81 28 f4 45 00 04
+```
+
+The code byte `0x04` is the app's `RvLinkMovementCommand` (`Stop=0, Forward=2,
+Reverse=3, HomeReset=4, AutoForward=5`) — retract = `HomeReset`. **Only retract
+(`in`) was captured**; extend (`out`) is inferred as `Forward` (`0x02`) and is
+unconfirmed, so the CLI gates `out` behind `--yes`. Both frame families and the
+bus−2 rule are pinned in `tests/protocol.rs`; implemented as
+`movement_*_wire` / `Client::run_movement` and the `awning` CLI command.
 
 ### Device table with part numbers (finally captured)
 

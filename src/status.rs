@@ -89,6 +89,8 @@ impl Default for Registry {
             (0xa6, "Accent light", Kind::Light),
             (0x9c, "Leveler", Kind::Unknown),
             (0xe1, "Leveler tilt", Kind::Unknown),
+            (0xf4, "Awning", Kind::Unknown),
+            (0xe9, "Side awning", Kind::Unknown),
         ] {
             map.insert(id, (name.to_string(), kind));
         }

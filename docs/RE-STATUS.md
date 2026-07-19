@@ -22,6 +22,9 @@ of `PROTOCOL.md` for the full write-up.
 - Live end-to-end test of synthesized commands (owner-side; the coach net has no
   internet). Highest-value next step: confirm `onecontrol color 0xa6 <rrggbb>`
   actually changes the light.
+- Awning **extend** (`out`) — only retract (`in`, code `0x04`) was captured;
+  extend is inferred as `Forward` (`0x02`) and gated behind `--yes`. Capture an
+  extend to confirm.
 - Part-number → friendly-label table (we now have id → part number).
 - Leveler angle scaling for `0xe1`; slides/HVAC not yet seen.
 - Reliable read of `0x00`-valued sensors (empty tanks) — framing detail.

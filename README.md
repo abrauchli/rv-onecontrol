@@ -179,6 +179,25 @@ or the built-in registry) and routes accordingly:
   output), so the level is applied hue-preserving and absolute — `100` is the
   shown hue at full, `0` is off. This part is inferred, not yet confirmed live.
 
+### Awnings (held movement)
+
+Awnings run only while the tool holds them, matching the app's dead-man's-switch
+protocol — so **Ctrl-C stops immediately**, and even an abrupt kill halts the
+motor within ~1 s (the gateway stops when the frames cease):
+
+```sh
+onecontrol awning 0xf4 in 10           # retract for 10 s (main awning)
+onecontrol awning side in 8            # side awning (0xe9) in for 8 s
+onecontrol awning 0xf4 out 5 --yes     # extend for 5 s (see caveat)
+```
+
+`in` (retract) is verified from the capture. **`out` (extend) is inferred, not
+captured** — the tool refuses it without `--yes`, since extending into something
+is the risky direction. If `0x02` turns out wrong, capture yourself extending
+(`onecontrol monitor --raw`) and pass the real code via `--code 0xNN`. The two
+patio awnings on the reference coach were `0xf4` (main) and `0xe9` (side);
+duration is clamped to 60 s. Retracting both took ~10 s each.
+
 > **Per-session bus id.** Commands carry a byte (the old "DeviceTableId") that the
 > gateway **reassigns every session** — it was `0xd6` in one capture and `0x2a`
 > in another. The tool now **auto-detects** it: on connect it watches the

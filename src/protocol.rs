@@ -184,6 +184,75 @@ pub fn set_rainbow_wire(bus: u8, device: u8) -> Vec<u8> {
     cobs::encode(&command_payload(FLAG, bus, device, &value))
 }
 
+// ---------------------------------------------------------------------------
+// Movement (awnings / slides / jacks) — held, momentary commands.
+//
+// A movement runs only while the phone keeps sending frames (a dead-man's
+// switch: the gateway stops the motor within ~1 s of the frames ceasing). Each
+// tick the app sends two frames: a "move" on the command bus and a keepalive on
+// the transaction bus. Captured (both patio awnings retracting):
+//
+//   move       01 81 2a <dev> 00 04         (04 = the movement code)
+//   stop       01 81 2a <dev> 00 00
+//   begin      02 81 28 <dev> 42 00 04      (transaction bus = command bus - 2)
+//   commit     06 81 28 <dev> 43 00 04 <4-byte client token>
+//   keepalive  02 81 28 <dev> 44 00 04      (repeated each tick with "move")
+//   end        02 81 28 <dev> 45 00 04
+//
+// The movement code is the app's RvLinkMovementCommand enum, also seen on the
+// leveler: Stop=0, Forward=2, Reverse=3, HomeReset=4, AutoForward=5. Awning
+// retract used HomeReset (0x04) — verified. Extend was **not** captured.
+
+/// Movement codes (first value byte). `IN`/retract is verified; `OUT`/extend is
+/// inferred (Forward) and unconfirmed — see `docs/PROTOCOL.md`.
+pub const MOVE_STOP: u8 = 0x00;
+pub const MOVE_OUT: u8 = 0x02; // Forward — inferred extend, UNVERIFIED
+pub const MOVE_IN: u8 = 0x04; // HomeReset — verified awning retract
+
+/// Transaction sub-opcodes on the op-`28` bus.
+const TXN_BEGIN: u8 = 0x42;
+const TXN_COMMIT: u8 = 0x43;
+const TXN_KEEPALIVE: u8 = 0x44;
+const TXN_END: u8 = 0x45;
+
+/// The command-bus "move"/"stop" frame: `01 81 <bus> <dev> 00 <code>`.
+pub fn movement_move_wire(bus: u8, dev: u8, code: u8) -> Vec<u8> {
+    cobs::encode(&command_payload(FLAG, bus, dev, &[code]))
+}
+
+/// Transaction-bus frame: `<vlen> 81 <qbus> <dev> <sub> 00 <code> [token]`,
+/// where `qbus` is the transaction bus (`bus - 2`).
+fn txn_wire(qbus: u8, dev: u8, sub: u8, code: u8, token: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(7 + token.len());
+    p.push((2 + token.len()) as u8); // value length: 00, code, then token
+    p.push(FLAG);
+    p.push(qbus);
+    p.push(dev);
+    p.push(sub);
+    p.push(0x00);
+    p.push(code);
+    p.extend_from_slice(token);
+    cobs::encode(&p)
+}
+
+/// Transaction bus for movement handshakes: the command bus minus 2.
+pub fn transaction_bus(bus: u8) -> u8 {
+    bus.wrapping_sub(2)
+}
+
+pub fn movement_begin_wire(qbus: u8, dev: u8, code: u8) -> Vec<u8> {
+    txn_wire(qbus, dev, TXN_BEGIN, code, &[])
+}
+pub fn movement_commit_wire(qbus: u8, dev: u8, code: u8, token: [u8; 4]) -> Vec<u8> {
+    txn_wire(qbus, dev, TXN_COMMIT, code, &token)
+}
+pub fn movement_keepalive_wire(qbus: u8, dev: u8, code: u8) -> Vec<u8> {
+    txn_wire(qbus, dev, TXN_KEEPALIVE, code, &[])
+}
+pub fn movement_end_wire(qbus: u8, dev: u8, code: u8) -> Vec<u8> {
+    txn_wire(qbus, dev, TXN_END, code, &[])
+}
+
 /// The connect/subscribe payloads the official app sends right after opening the
 /// TCP connection. The gateway streams the **device table** (id → part number /
 /// function) in response to these; a bare listening socket never gets it.

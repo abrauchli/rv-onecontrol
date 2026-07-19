@@ -70,6 +70,55 @@ impl Client {
         self.send_wire(&protocol::set_rainbow_wire(bus, device))
     }
 
+    /// Drive a movement device (awning/slide/jack) for `dur`, holding it with
+    /// begin→commit, then keepalive+move each tick, and always finishing with
+    /// stop→end. Returns early (still stopping cleanly) as soon as `stop`
+    /// becomes true — wire a Ctrl-C handler to it. `code` is the direction
+    /// ([`protocol::MOVE_IN`] etc.); `token` is a client-chosen 4-byte id.
+    ///
+    /// Even an abrupt kill is safe: the gateway halts the motor within ~1 s of
+    /// the frames stopping (dead-man's switch). Sending stop just makes it
+    /// immediate.
+    pub fn run_movement(
+        &mut self,
+        bus: u8,
+        dev: u8,
+        code: u8,
+        dur: Duration,
+        token: [u8; 4],
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let qbus = protocol::transaction_bus(bus);
+        let interrupted = |s: &std::sync::atomic::AtomicBool| s.load(Relaxed);
+
+        self.send_wire(&protocol::movement_begin_wire(qbus, dev, code))?;
+        self.send_wire(&protocol::movement_commit_wire(qbus, dev, code, token))?;
+
+        let tick = Duration::from_millis(400);
+        let deadline = std::time::Instant::now() + dur;
+        let mut hit_deadline = false;
+        while !interrupted(stop) {
+            if std::time::Instant::now() >= deadline {
+                hit_deadline = true;
+                break;
+            }
+            self.send_wire(&protocol::movement_keepalive_wire(qbus, dev, code))?;
+            self.send_wire(&protocol::movement_move_wire(bus, dev, code))?;
+            // Sleep in small steps so a stop/deadline is acted on promptly.
+            let step = Duration::from_millis(50);
+            let until = (std::time::Instant::now() + tick).min(deadline);
+            while std::time::Instant::now() < until && !interrupted(stop) {
+                std::thread::sleep(step.min(until.saturating_duration_since(std::time::Instant::now())));
+            }
+        }
+
+        // Always stop, whatever the reason we left the loop.
+        self.send_wire(&protocol::movement_move_wire(bus, dev, protocol::MOVE_STOP))?;
+        self.send_wire(&protocol::movement_end_wire(qbus, dev, code))?;
+        Ok(hit_deadline)
+    }
+
     /// One pass over the stream that captures both the session command **bus
     /// id** (see [`Self::discover_bus_id`]) and the latest RGB color reported
     /// for each device (`08 03 <id> <mode> <r> <g> <b>`). Used to prime a

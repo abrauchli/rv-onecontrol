@@ -6,8 +6,9 @@
 use rv_onecontrol::cobs::{self, Decoder};
 use rv_onecontrol::crc::crc8;
 use rv_onecontrol::protocol::{
-    set_rainbow_wire, set_rgb_wire, set_state_payload, set_state_wire, Device,
-    DEFAULT_DEVICE_TABLE_ID, LIGHT_CH1, LIGHT_CH2, WATER_HEATER, WATER_PUMP,
+    movement_begin_wire, movement_commit_wire, movement_keepalive_wire, movement_move_wire,
+    set_rainbow_wire, set_rgb_wire, set_state_payload, set_state_wire, transaction_bus, Device,
+    DEFAULT_DEVICE_TABLE_ID, LIGHT_CH1, LIGHT_CH2, MOVE_IN, MOVE_STOP, WATER_HEATER, WATER_PUMP,
 };
 
 fn hex(b: &[u8]) -> String {
@@ -89,6 +90,32 @@ fn rgb_commands_match_the_leveler_rgb_capture() {
     let mut d = Decoder::new();
     let frames = d.push(&set_rgb_wire(0x2a, 0xa6, [0xa1, 0x5e, 0x00]));
     assert_eq!(hex(&frames[0]), "08812aa60001a15e0000000000");
+}
+
+#[test]
+fn awning_movement_matches_the_retract_capture() {
+    // Session command bus 0x2a -> transaction bus 0x28. Patio awning 0xf4,
+    // retract code 0x04. Decode each framed wire back to the captured payload.
+    let bus = 0x2a;
+    let qbus = transaction_bus(bus);
+    assert_eq!(qbus, 0x28);
+
+    let cases: &[(Vec<u8>, &str)] = &[
+        (movement_move_wire(bus, 0xf4, MOVE_IN), "01812af40004"), // move (retract)
+        (movement_move_wire(bus, 0xf4, MOVE_STOP), "01812af40000"), // stop
+        (movement_begin_wire(qbus, 0xf4, MOVE_IN), "028128f4420004"), // begin
+        (
+            movement_commit_wire(qbus, 0xf4, MOVE_IN, [0x62, 0x64, 0x80, 0x16]),
+            "068128f443000462648016", // commit + token
+        ),
+        (movement_keepalive_wire(qbus, 0xf4, MOVE_IN), "028128f4440004"), // keepalive
+    ];
+    for (wire, expect) in cases {
+        let mut d = Decoder::new();
+        let frames = d.push(wire);
+        assert_eq!(frames.len(), 1, "one frame from {expect}");
+        assert_eq!(hex(&frames[0]), *expect);
+    }
 }
 
 #[test]
