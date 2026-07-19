@@ -17,20 +17,55 @@
 //! `crate::cobs::encode` then appends a CRC-8 and COBS-frames it, reproducing
 //! the captured wire bytes exactly (see `tests/protocol.rs`).
 //!
-//! Everything here is capture-specific until confirmed live on your coach — the
-//! device ids and especially the `DeviceTableId` come from the gateway's device
-//! enumeration. See the crate README and `docs/APP-INTERNALS.md`.
+//! ## General command layout
+//!
+//! A second capture (leveler + RGB session) generalized the frame. Every
+//! command is:
+//!
+//! ```text
+//! <vlen> <flag> <bus> <device-id> 0x00 <value…>
+//! │      │      │     │           │    └ vlen value bytes (state / color / …)
+//! │      │      │     │           └ constant separator
+//! │      │      │     └ device id (circuit id)
+//! │      │      └ session **bus id** (byte 3) — see below
+//! │      └ flag: 0x80 (reference) / 0x81 (leveler+RGB session)
+//! └ number of value bytes that follow the separator
+//! ```
+//!
+//! - on/off: one value byte → `vlen=01`, value `0x83`(on)/`0x80`(off).
+//! - RGB:    eight value bytes → `vlen=08`, `<mode> <r> <g> <b> <trailing4>`.
+//!
+//! ## The bus id (byte 3) varies per session
+//!
+//! Byte 3 (the old "DeviceTableId") was `0xd6` in the first capture and `0x2a`
+//! in the second — it is reassigned each session. Crucially, the gateway
+//! **broadcasts device status in this same command format**, so a client can
+//! learn the current value by watching the stream: any received frame whose
+//! flag byte is `0x80`/`0x81` carries the live bus id in byte 3. See
+//! [`crate::client::Client::discover_bus_id`].
+//!
+//! Everything here is capture-specific until confirmed live on your coach.
+//! See the crate README and `docs/APP-INTERNALS.md`.
 
 use crate::cobs;
 
 /// Message-class / flag prefix seen on every device command (`01 80`).
 pub const COMMAND_PREFIX: [u8; 2] = [0x01, 0x80];
 
-/// `DeviceTableId` — identifies the device table the gateway loaded this
-/// session. Constant within a table, but reassigned when the table reloads, so
-/// discover yours with `onecontrol monitor` if commands are rejected. `0xd6`
-/// was the value in the reference capture.
+/// Flag byte (byte 2). The reference on/off capture used `0x80`; the later
+/// leveler/RGB session used `0x81`. The low bit looks like a protocol/sequence
+/// flag; either is accepted in practice. `0x81` is what current firmware emits.
+pub const FLAG_LEGACY: u8 = 0x80;
+pub const FLAG: u8 = 0x81;
+
+/// Session **bus id** (byte 3). Reassigned each session (see module docs);
+/// discover the live value with [`crate::client::Client::discover_bus_id`].
+/// `0xd6` was the value in the reference capture and is the fallback default.
 pub const DEFAULT_DEVICE_TABLE_ID: u8 = 0xD6;
+
+/// RGB light mode byte (first value byte of an RGB command / telemetry).
+pub const RGB_MODE_SOLID: u8 = 0x01;
+pub const RGB_MODE_RAINBOW: u8 = 0x08;
 
 /// Observed state byte values (low bit is the actual on/off).
 pub const STATE_ON: u8 = 0x83;
@@ -106,6 +141,47 @@ pub fn set_state_payload(table_id: u8, device: Device, on: bool) -> Vec<u8> {
 /// the default device table id.
 pub fn set_state_wire(device: Device, on: bool) -> Vec<u8> {
     cobs::encode(&set_state_payload(DEFAULT_DEVICE_TABLE_ID, device, on))
+}
+
+/// Build a generic command payload: `<vlen> <flag> <bus> <device> 0x00 <value…>`
+/// (before COBS framing). This is the shape every command shares.
+pub fn command_payload(flag: u8, bus: u8, device: u8, value: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(5 + value.len());
+    p.push(value.len() as u8);
+    p.push(flag);
+    p.push(bus);
+    p.push(device);
+    p.push(0x00);
+    p.extend_from_slice(value);
+    p
+}
+
+/// Set-state payload against an explicit session bus id (flag `0x81`).
+pub fn set_state_payload_bus(bus: u8, device: Device, on: bool) -> Vec<u8> {
+    command_payload(FLAG, bus, device.id, &[if on { STATE_ON } else { STATE_OFF }])
+}
+
+/// The 8 value bytes of an RGB command: `<mode> <r> <g> <b> <trailing4>`.
+/// `trailing` carries animation state; a clean solid set uses all-zero, which
+/// is exactly what the app sent for a fresh color (verified: setting `eb99f7`
+/// echoed back `08 03 <id> 01 eb 99 f7 …` in telemetry).
+fn rgb_value(mode: u8, rgb: [u8; 3], trailing: [u8; 4]) -> [u8; 8] {
+    [
+        mode, rgb[0], rgb[1], rgb[2], trailing[0], trailing[1], trailing[2], trailing[3],
+    ]
+}
+
+/// Wire bytes to set an RGB light to a solid color.
+pub fn set_rgb_wire(bus: u8, device: u8, rgb: [u8; 3]) -> Vec<u8> {
+    let value = rgb_value(RGB_MODE_SOLID, rgb, [0, 0, 0, 0]);
+    cobs::encode(&command_payload(FLAG, bus, device, &value))
+}
+
+/// Wire bytes to put an RGB light into animated rainbow mode. The trailing
+/// `00 02 ee 00` is the animation-config the app sent when enabling rainbow.
+pub fn set_rainbow_wire(bus: u8, device: u8) -> Vec<u8> {
+    let value = rgb_value(RGB_MODE_RAINBOW, [0, 0, 0], [0x00, 0x02, 0xee, 0x00]);
+    cobs::encode(&command_payload(FLAG, bus, device, &value))
 }
 
 /// The connect/subscribe payloads the official app sends right after opening the

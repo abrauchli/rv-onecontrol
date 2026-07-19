@@ -194,10 +194,14 @@ thing to solve before tank telemetry can be read reliably.
   is visible; the fractional part / units need a couple more reference points.
 - Mapping object ids ↔ part numbers ↔ friendly labels (needs the app's own
   table or the cloud API response).
-- Dimming levels for lights (only full on/off captured).
 - Reliable read of `0x00`-valued sensors (empty tanks) — see above.
-- Other devices: awnings, slides, jacks, HVAC, temperatures.
-- Whether `80 d6` is stable or per-session (the single biggest open question).
+- Slides, jacks, HVAC, temperatures (RGB, awning, leveler, dimming now decoded —
+  see the second-capture section below).
+
+**Resolved by the second capture** (see below): `80 d6` is **per-session** (byte 3
+is a session bus id) but **derivable** from the broadcast status-bus + 2; RGB
+color/rainbow control; the leveler devices; dimming/awning "hold" commands; and
+the part-number device table.
 
 ## Reproducing the analysis
 
@@ -210,3 +214,123 @@ thing to solve before tank telemetry can be read reliably.
 - `crc.py` — brute-force the CRC parameters against the 8 command frames.
 
 Point their `PATH` constant at your decrypted `*-dec.pcap`.
+
+---
+
+## Second capture — RGB, leveler, dimming, and the per-session bus id
+
+Source: `dump-lvler-info-manual-retract-awning-side-dim-led-rainbow-yellow-solid-purple-brightness100.pcapng`
+(same coach/SSID, decrypted the same way). Actions performed: open the Level-Up
+**leveler** in info then manual mode (no actual leveling), retract an **awning**,
+**dim** the ambient LEDs (~90 %), enable **rainbow** on the accent light, back to
+**solid** (kept the last rainbow color, amber), set a **purple**, brightness 100.
+
+This capture generalized the command frame and answered the biggest open
+question ("is `80 d6` per-session?" — **yes**).
+
+### General command layout
+
+Every phone→gateway command is:
+
+```
+<vlen> <flag> <bus> <device-id> 0x00 <value…>
+ │      │      │     │           │    └ exactly <vlen> value bytes
+ │      │      │     │           └ constant separator
+ │      │      │     └ device/circuit id
+ │      │      └ session bus id (see below)
+ │      └ flag byte: 0x80 (first capture) / 0x81 (this capture)
+ └ number of value bytes after the separator
+```
+
+- **`vlen` = value length.** on/off → `01` (one state byte); RGB → `08` (eight
+  value bytes). This is what made `01 80 d6 …` look like a fixed prefix — the
+  `01` was just "one value byte."
+- on/off value: `0x83` (on) / `0x80` (off), as before.
+
+### The bus id (byte 3) is per-session — and derivable
+
+Byte 3 was `0xd6` in the first capture and `0x2a` in this one; it is reassigned
+each session. It is **not** the gateway's device id and not otherwise constant.
+But the gateway continuously broadcasts per-device status in a sibling frame
+family:
+
+```
+<len> <0x80|0x81> <status-bus> <device> <0x11|0x31> 0x00 <val…>
+```
+
+and, verified across **both** captures, the command bus id equals the
+**status-bus + 2**:
+
+| capture | status-bus (broadcast) | command bus (byte 3) |
+|---------|------------------------|----------------------|
+| first   | `0xd4`                 | `0xd6`               |
+| second  | `0x28`                 | `0x2a`               |
+
+A client learns it passively within ~2 s of connecting by taking the most
+common `status-bus` and adding 2. Implemented in
+`Client::discover_bus_id`; the CLI auto-detects it for every command.
+(The parallel `0x11`/`0x31` marker distinguishes analog vs. digital status; a
+third channel with byte 3 `0x4a`/`0x35` carries metadata/analog and is skipped.)
+
+### RGB lights (`ActionRgb`) — verified
+
+The accent light is device **`0xa6`**. A color command carries eight value bytes:
+
+```
+08 <flag> <bus> a6 00  <mode> <R> <G> <B> <t0> <t1> <t2> <t3>
+                        │      └───────┘   └─────────────┘
+                        │      color        animation/trailing state
+                        └ 0x01 = solid, 0x08 = rainbow
+```
+
+Confirmed input→output against telemetry echoes (`08 03 a6 <mode> <RGB> …`):
+
+| command payload                    | resulting telemetry           | color        |
+|------------------------------------|-------------------------------|--------------|
+| `08 81 2a a6 00 01 eb99f7 00000000`| `08 03 a6 01 eb99f7 …`         | light purple |
+| `08 81 2a a6 00 08 000000 0002ee00`| `08 03 a6 08 <sweeping> …`     | rainbow      |
+| `08 81 2a a6 00 01 a15e00 0002ee00`| `08 03 a6 01 a15e00 …`         | amber        |
+
+- **Solid** uses `mode 0x01`; a clean set uses all-zero trailing.
+- **Rainbow** uses `mode 0x08`; during it the telemetry `RGB` sweeps hue while
+  the trailing `00 02 ee 00` (animation config) stays. "Back to solid" freezes
+  whatever hue was showing (here amber `a15e00`).
+
+Implemented as `set_rgb_wire` / `set_rainbow_wire`, pinned in `tests/protocol.rs`.
+
+### The Level-Up leveler — devices `0x9c` and `0xe1`
+
+Opening the leveler screen makes the gateway **mirror the panel's LCD** as text
+on device **`0x9c`** (frames `08 87 9c 00 <addr> <chars…>`, a scrolling display
+buffer). Reassembled, it reproduces the physical panel exactly and matched the
+owner's live readings:
+
+```
+Front/Rear: +0.2    Side/Side:  +0.0    Jacks down
+PSI switch closed   Voltage / Angle     MANUAL MODE   IDS-CAN
+Auto Retract        Manual  Info
+```
+
+Device **`0xe1`** carries the numeric leveler telemetry (two 16-bit fields that
+tracked together as the unit moved in manual mode); exact angle scaling TBD.
+Awning-retract and LED-dim were "hold" commands: repeated `01 81 <bus> <id> 00 04`
+frames (button held) terminated by `… 00 00` (released) — device `0xf4`
+(awning) and `0xe9` (LED dim). A separate `03 81 <bus> e7 00 <2 bytes>` stream
+looks like a continuous slider (leveler/among the manual-mode controls).
+
+### Device table with part numbers (finally captured)
+
+This session's metadata stream did include the device table: frames
+`08 8X <id> 4a 00 <ascii part-number>` map each device id to a Lippert part
+number (the friendly-name source still needs the app's part→label table):
+
+| part number | device ids (this coach) |
+|-------------|-------------------------|
+| `17723-J`   | 09, 65, 75, a5, c1, d1, d9, f9 |
+| `21447-B`   | 05, 35, 51, 59, 6d, 81, dd, e5, fd |
+| `21377-D`   | 19, 2d, 3d, 95, 99, e1 |
+| `22895-E`   | f1, f5 |
+| `21246-B` / `17727-H` / `20205-H` | 9d / a9 (multi-record) |
+
+`analysis/` script `newcap*.py` (in the scratchpad) reproduces all of the above
+from the decrypted second capture.

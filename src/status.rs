@@ -86,6 +86,7 @@ impl Default for Registry {
             (0x27, "Tank (0x27)", Kind::Tank),
             (0x60, "Tank (0x60)", Kind::Tank),
             (0x7c, "Battery", Kind::Battery),
+            (0xa6, "Accent light", Kind::Light),
         ] {
             map.insert(id, (name.to_string(), kind));
         }

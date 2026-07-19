@@ -3,15 +3,28 @@
 Working handoff for picking this back up in a later session. `PROTOCOL.md` is
 the reference spec; this file is the "where we are / what's next" log.
 
-_Last updated: 2026-07-18._
+_Last updated: 2026-07-18 (second capture: RGB / leveler / bus id)._
 
 ## TL;DR
 
-We decrypted one Wi-Fi capture of the OneControl/MyRV app driving a coach and
-recovered enough to **control lights, water pump, and water heater** from a PC
-(implemented + tested in this crate). Device **enumeration** and **status/
-telemetry** are understood structurally but not fully decoded — the main blocker
-is a `0x00`-in-payload framing detail (see Open questions).
+We decrypted two Wi-Fi captures of the OneControl/MyRV app driving a coach and
+recovered enough to **control lights, water pump, water heater, and RGB accent
+lights (solid color + rainbow)** from a PC (implemented + tested in this crate).
+The command frame is fully generalized (`<vlen> <flag> <bus> <id> 00 <value>`),
+and the once-mysterious byte 3 (`0xd6`/`0x2a`) is confirmed **per-session but
+auto-derivable** as *broadcast-status-bus + 2* — so synthesized commands can now
+target the right bus without guessing. The **leveler** is device `0x9c` (mirrors
+the panel LCD as text) + `0xe1` (numeric tilt). See the second-capture section
+of `PROTOCOL.md` for the full write-up.
+
+### Still open
+
+- Live end-to-end test of synthesized commands (owner-side; the coach net has no
+  internet). Highest-value next step: confirm `onecontrol color 0xa6 <rrggbb>`
+  actually changes the light.
+- Part-number → friendly-label table (we now have id → part number).
+- Leveler angle scaling for `0xe1`; slides/HVAC not yet seen.
+- Reliable read of `0x00`-valued sensors (empty tanks) — framing detail.
 
 ## Source material
 

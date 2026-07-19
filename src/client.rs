@@ -51,6 +51,48 @@ impl Client {
         self.send_wire(&protocol::set_state_wire(device, on))
     }
 
+    /// Set a device on/off against an explicit session bus id.
+    pub fn set_state_bus(&mut self, bus: u8, device: Device, on: bool) -> io::Result<()> {
+        self.send_wire(&protocol::set_state_payload_bus(bus, device, on))
+    }
+
+    /// Set an RGB light to a solid color (session bus id required).
+    pub fn set_rgb(&mut self, bus: u8, device: u8, rgb: [u8; 3]) -> io::Result<()> {
+        self.send_wire(&protocol::set_rgb_wire(bus, device, rgb))
+    }
+
+    /// Put an RGB light into animated rainbow mode.
+    pub fn set_rainbow(&mut self, bus: u8, device: u8) -> io::Result<()> {
+        self.send_wire(&protocol::set_rainbow_wire(bus, device))
+    }
+
+    /// Learn the current session's command **bus id** (command byte 3) by
+    /// watching the gateway's own status broadcasts.
+    ///
+    /// The gateway pushes per-device status in the frame family
+    /// `<len> <0x80|0x81> <status-bus> <device> <0x11|0x31> 0x00 …`, where
+    /// `status-bus` is a session-assigned value. Verified across two captures,
+    /// the value used to **address commands** is exactly `status-bus + 2`
+    /// (`0xd4→0xd6`, `0x28→0x2a`). We tally the status-bus over `dur` and return
+    /// `most_common + 2`. Returns `None` if no status frame arrives in time.
+    pub fn discover_bus_id(&mut self, dur: Duration) -> io::Result<Option<u8>> {
+        let mut counts: std::collections::HashMap<u8, u32> = std::collections::HashMap::new();
+        self.read_payloads_for(dur, |p| {
+            if p.len() >= 6
+                && (p[1] == protocol::FLAG || p[1] == protocol::FLAG_LEGACY)
+                && p[3] != 0x4a // skip the metadata/analog channel families
+                && p[3] != 0x35
+                && (p[4] == 0x11 || p[4] == 0x31)
+            {
+                *counts.entry(p[2]).or_default() += 1;
+            }
+        })?;
+        Ok(counts
+            .into_iter()
+            .max_by_key(|&(_, n)| n)
+            .map(|(status_bus, _)| status_bus.wrapping_add(2)))
+    }
+
     /// Read raw socket bytes for `dur`, invoking `on_bytes` for each chunk.
     /// Unlike [`Self::read_payloads_for`] this does no COBS decoding, so it
     /// captures frames the decoder would drop (e.g. the device table).

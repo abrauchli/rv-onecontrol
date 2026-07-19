@@ -44,6 +44,18 @@ enum Command {
     On { name: String },
     /// Turn a device off.
     Off { name: String },
+    /// Set an RGB light to a solid color: `color 0xa6 c882d2` (RRGGBB hex).
+    Color {
+        /// RGB light device id (e.g. 0xa6 for the accent light).
+        id: String,
+        /// Color as RRGGBB hex (e.g. c882d2, or #c882d2).
+        rgb: String,
+    },
+    /// Put an RGB light into animated rainbow mode: `rainbow 0xa6`.
+    Rainbow {
+        /// RGB light device id.
+        id: String,
+    },
     /// Save a persistent label for a device id: `name 0x79 Fuel`.
     Name { id: String, label: String },
     /// Find the OneControl gateway on the current network.
@@ -113,6 +125,8 @@ impl Cli {
         match &self.cmd {
             Command::On { name } => self.set(name, true),
             Command::Off { name } => self.set(name, false),
+            Command::Color { id, rgb } => self.color(id, rgb),
+            Command::Rainbow { id } => self.rainbow(id),
             Command::Name { id, label } => {
                 let Some((id, _)) = config::parse_line(&format!("{id}={label}")) else {
                     eprintln!("bad id '{id}' (expected 0xNN or decimal)");
@@ -197,10 +211,42 @@ impl Cli {
             return Ok(ExitCode::FAILURE);
         };
         let mut c = self.connect()?;
+        let bus = resolve_bus(&mut c);
         for d in devices {
-            c.set_state(d, on)?;
+            c.set_state_bus(bus, d, on)?;
             println!("{} -> {}", d.name, if on { "ON" } else { "OFF" });
         }
+        Ok(ExitCode::SUCCESS)
+    }
+
+    fn color(&self, id: &str, rgb: &str) -> io::Result<ExitCode> {
+        let Some(id) = parse_u8(id) else {
+            eprintln!("bad device id '{id}' (expected 0xNN or decimal)");
+            return Ok(ExitCode::FAILURE);
+        };
+        let Some(rgb) = parse_rgb(rgb) else {
+            eprintln!("bad color '{rgb}' (expected RRGGBB hex, e.g. c882d2)");
+            return Ok(ExitCode::FAILURE);
+        };
+        let mut c = self.connect()?;
+        let bus = resolve_bus(&mut c);
+        c.set_rgb(bus, id, rgb)?;
+        println!(
+            "0x{id:02x} -> #{:02x}{:02x}{:02x}",
+            rgb[0], rgb[1], rgb[2]
+        );
+        Ok(ExitCode::SUCCESS)
+    }
+
+    fn rainbow(&self, id: &str) -> io::Result<ExitCode> {
+        let Some(id) = parse_u8(id) else {
+            eprintln!("bad device id '{id}' (expected 0xNN or decimal)");
+            return Ok(ExitCode::FAILURE);
+        };
+        let mut c = self.connect()?;
+        let bus = resolve_bus(&mut c);
+        c.set_rainbow(bus, id)?;
+        println!("0x{id:02x} -> rainbow");
         Ok(ExitCode::SUCCESS)
     }
 
@@ -361,6 +407,43 @@ fn wifi(action: &Option<WifiAction>) -> io::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Discover the session's command bus id by watching the gateway's status
+/// broadcasts; fall back to the reference default if none is seen in time.
+fn resolve_bus(c: &mut Client) -> u8 {
+    match c.discover_bus_id(Duration::from_millis(2500)) {
+        Ok(Some(bus)) => {
+            eprintln!("bus:   0x{bus:02x} (discovered)");
+            bus
+        }
+        _ => {
+            let bus = protocol::DEFAULT_DEVICE_TABLE_ID;
+            eprintln!("bus:   0x{bus:02x} (default — no status seen to auto-detect; use --addr and retry if ignored)");
+            bus
+        }
+    }
+}
+
+fn parse_u8(s: &str) -> Option<u8> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u8>().ok()
+    }
+}
+
+fn parse_rgb(s: &str) -> Option<[u8; 3]> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    Some([
+        u8::from_str_radix(&s[0..2], 16).ok()?,
+        u8::from_str_radix(&s[2..4], 16).ok()?,
+        u8::from_str_radix(&s[4..6], 16).ok()?,
+    ])
 }
 
 fn hex(b: &[u8]) -> String {

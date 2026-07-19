@@ -6,8 +6,8 @@
 use rv_onecontrol::cobs::{self, Decoder};
 use rv_onecontrol::crc::crc8;
 use rv_onecontrol::protocol::{
-    set_state_payload, set_state_wire, Device, DEFAULT_DEVICE_TABLE_ID, LIGHT_CH1, LIGHT_CH2,
-    WATER_HEATER, WATER_PUMP,
+    set_rainbow_wire, set_rgb_wire, set_state_payload, set_state_wire, Device,
+    DEFAULT_DEVICE_TABLE_ID, LIGHT_CH1, LIGHT_CH2, WATER_HEATER, WATER_PUMP,
 };
 
 fn hex(b: &[u8]) -> String {
@@ -66,6 +66,29 @@ fn cobs_round_trips_every_command() {
         assert_eq!(frames.len(), 1, "expected one frame from {wire}");
         assert_eq!(frames[0], payload);
     }
+}
+
+#[test]
+fn rgb_commands_match_the_leveler_rgb_capture() {
+    // From the second capture (session bus id 0x2a, accent light 0xa6):
+    //   set solid #eb99f7  -> payload 08 81 2a a6 00 01 eb99f7 00000000
+    //   enable rainbow     -> payload 08 81 2a a6 00 08 000000 0002ee00
+    // Verify our COBS-framed wire decodes back to exactly those payloads.
+    let mut d = Decoder::new();
+    let frames = d.push(&set_rgb_wire(0x2a, 0xa6, [0xeb, 0x99, 0xf7]));
+    assert_eq!(frames.len(), 1);
+    assert_eq!(hex(&frames[0]), "08812aa60001eb99f700000000");
+
+    let mut d = Decoder::new();
+    let frames = d.push(&set_rainbow_wire(0x2a, 0xa6));
+    assert_eq!(frames.len(), 1);
+    assert_eq!(hex(&frames[0]), "08812aa600080000000002ee00");
+
+    // A second observed solid color, amber #a15e00 (kept from rainbow), differs
+    // only in the RGB triple — confirms the field layout, not a fluke match.
+    let mut d = Decoder::new();
+    let frames = d.push(&set_rgb_wire(0x2a, 0xa6, [0xa1, 0x5e, 0x00]));
+    assert_eq!(hex(&frames[0]), "08812aa60001a15e0000000000");
 }
 
 #[test]

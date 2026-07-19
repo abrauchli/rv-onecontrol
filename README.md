@@ -154,6 +154,28 @@ onecontrol on lights                  # both light channels
 onecontrol on 0x4d                    # a device id you discovered
 ```
 
+### RGB accent lights
+
+The accent/ambient RGB light (device `0xa6` on the reference coach) takes a solid
+color or animated rainbow. Colors are `RRGGBB` hex:
+
+```sh
+onecontrol color 0xa6 c882d2          # solid purple
+onecontrol color 0xa6 '#a15e00'       # amber (leading # ok)
+onecontrol rainbow 0xa6               # animated rainbow mode
+```
+
+This is derived from a capture where those exact commands were echoed back in
+telemetry (see `docs/PROTOCOL.md`), but hasn't been confirmed live yet.
+
+> **Per-session bus id.** Commands carry a byte (the old "DeviceTableId") that the
+> gateway **reassigns every session** — it was `0xd6` in one capture and `0x2a`
+> in another. The tool now **auto-detects** it: on connect it watches the
+> gateway's status broadcasts for ~2 s and derives the value (it's the broadcast
+> bus + 2, verified across both captures). You'll see `bus: 0xNN (discovered)`.
+> If it can't detect one it falls back to `0xd6` and says so; if commands are
+> then ignored, that mismatch is the first thing to suspect.
+
 ### Other
 
 ```sh
@@ -204,17 +226,18 @@ against a decrypted capture (`cobs_decode.py` is the transport decoder).
 |----------------------------------------------|-----------|-------|
 | Transport = TCP 6969 on the MyRV AP          | High      | Capture |
 | COBS framing + CRC-8 (seed `0x55`)           | High      | Ported from decompiled app; decodes 901/901 payloads, reproduces every frame |
-| On/off payload `01 80 d6 <id> 00 <83/80>`    | High      | 8 frames map exactly to the 6 app actions |
-| Device ids `0x67/0x70/0xd4/0x4d`             | Medium    | Correct for the captured coach; yours may differ |
-| `DeviceTableId 0xd6` stable across reconnects | Medium   | It's the loaded-table id; reassigned when the table reloads |
+| Command layout `<vlen> <flag> <bus> <id> 00 <value>` | High | Two captures; on/off + RGB frames map exactly to app actions |
+| RGB solid/rainbow (`08 …` value)             | High      | Set colors echoed back byte-for-byte in telemetry |
+| Bus id (byte 3) is per-session = status-bus + 2 | High   | Verified on both captures (`d4→d6`, `28→2a`); auto-detected |
+| Device ids `0x67/0x70/0xd4/0x4d/0xa6`        | Medium    | Correct for the captured coach; yours may differ |
 | No auth/pairing needed before commands       | Medium    | The captured app just opened TCP and talked |
 
 If synthesized commands are ignored by your gateway, the most likely culprit is
-the **`DeviceTableId`** (`0xd6`) differing on your coach or after a table reload.
-Capture your own session with `monitor`, read it out of a real payload, and set
-`protocol::DEFAULT_DEVICE_TABLE_ID`. Dimming, awnings, slides, tank levels and
-status decoding are **not** implemented yet — the command types exist in the app
-(see `docs/APP-INTERNALS.md`) but aren't ported.
+the **bus id** (byte 3) — the tool auto-detects it from the status stream, but if
+no status is seen it falls back to `0xd6` and prints so. Run any command and
+check the `bus: 0xNN (discovered)` line. Slides, jacks, and HVAC aren't ported
+yet — the command types exist in the app (see `docs/APP-INTERNALS.md`); RGB,
+awning, leveler, and dimming are now understood (see `docs/PROTOCOL.md`).
 
 **Safety:** this can actuate real RV hardware (pumps, heaters, slides on other
 ids). Test with a harmless load (a light) first, and never actuate motorized
