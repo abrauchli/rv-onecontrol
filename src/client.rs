@@ -5,7 +5,9 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::cobs::{self, Decoder};
+use crate::command::Command;
 use crate::protocol::{self, Device};
+use crate::session;
 
 /// Default gateway endpoint observed in the capture.
 pub const DEFAULT_ADDR: &str = "192.168.1.1:6969";
@@ -201,6 +203,40 @@ impl Client {
             .map(|(status_bus, _)| status_bus.wrapping_add(2)))
     }
 
+    /// Probe which protocol generation the gateway speaks, by classifying the
+    /// telemetry it pushes on connect.
+    ///
+    /// - **v2 (current app):** the gateway opens with a 13-byte
+    ///   `GatewayInformation` event — payload `[0]=0x01` and, at `[4]`, the
+    ///   `DeviceTableId` used to address every command. Its presence is
+    ///   definitive.
+    /// - **old-gen (our captures):** no such event; instead a stream of short
+    ///   `<op> 03 <id> <val…>` status frames (`op` ∈ {01,05,08}).
+    ///
+    /// Returns `(gateway_information_payload, total_payloads, oldgen_status_frames)`.
+    pub fn probe_generation(
+        &mut self,
+        dur: Duration,
+    ) -> io::Result<(Option<Vec<u8>>, usize, usize)> {
+        let mut gw_info: Option<Vec<u8>> = None;
+        let mut total = 0usize;
+        let mut oldgen = 0usize;
+        self.read_payloads_for(dur, |p| {
+            total += 1;
+            // v2 GatewayInformation: 13-byte payload, EventType 0x01, and a
+            // plausible (small) protocol-version-major in byte 1 to avoid a
+            // stray old-gen frame that happens to start 0x01.
+            if gw_info.is_none() && p.len() >= 13 && p[0] == 0x01 && p[1] <= 0x10 {
+                gw_info = Some(p.to_vec());
+            }
+            // old-gen short status: <op> 03 <id> <val…>.
+            if p.len() >= 4 && p[1] == 0x03 && matches!(p[0], 0x01 | 0x05 | 0x08) {
+                oldgen += 1;
+            }
+        })?;
+        Ok((gw_info, total, oldgen))
+    }
+
     /// Read raw socket bytes for `dur`, invoking `on_bytes` for each chunk.
     /// Unlike [`Self::read_payloads_for`] this does no COBS decoding, so it
     /// captures frames the decoder would drop (e.g. the device table).
@@ -251,5 +287,264 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    /// Like [`Self::read_payloads_for`], but hands each payload to `on_frame`
+    /// already decoded as an IDS-CAN [`session::RxFrame`].
+    pub fn read_frames_for<F: FnMut(&session::RxFrame)>(
+        &mut self,
+        dur: Duration,
+        mut on_frame: F,
+    ) -> io::Result<()> {
+        self.read_payloads_for(dur, |p| {
+            if let Some(f) = session::parse_frame(p) {
+                on_frame(&f);
+            }
+        })
+    }
+}
+
+/// Result of a high-level [`Client::control`] call, for reporting to the user.
+#[derive(Debug, Clone)]
+pub struct ControlOutcome {
+    /// The CAN source address we claimed (or were given) for this session.
+    pub src: u8,
+    /// Whether the `RemoteControl` seed/key handshake completed.
+    pub session_opened: bool,
+    /// Whether the target device emitted any frame after the command (an echo /
+    /// status update — evidence the command was received).
+    pub device_responded: bool,
+}
+
+// ---------------------------------------------------------------------------
+// IDS-CAN session layer: address claim → RemoteControl session → COMMAND.
+// See `src/session.rs` and `docs/RE-STATUS.md` (2026-07-20). Timings are the
+// app's: BUS_LISTEN_TIME 1 s, ADDRESS_CLAIM_TIMEOUT 1 s, MESSAGE_RETRY_TIME
+// 500 ms, SESSION_TIMEOUT 5 s.
+
+impl Client {
+    fn send_frame(&mut self, wire: &[u8]) -> io::Result<()> {
+        self.stream.write_all(wire)?;
+        self.stream.flush()
+    }
+
+    /// Claim a CAN source address the way the app does (`AddressClaimManager`,
+    /// `091:6985`): listen ~1 s to see which addresses are in use, pick a free
+    /// one, broadcast a NETWORK address-claim `[addr, protoVer, MAC48]`, wait
+    /// the claim timeout, and commit if no lower-MAC node contests it.
+    ///
+    /// `mac` is our node identity (use a locally-administered value); a numeric-
+    /// ally lower MAC wins contention. `preferred`, if free, is tried first.
+    pub fn claim_address(&mut self, mac: [u8; 6], preferred: Option<u8>) -> io::Result<u8> {
+        // 1. Listen to learn addresses currently on the bus.
+        let mut used = std::collections::HashSet::new();
+        self.read_frames_for(Duration::from_millis(1100), |f| {
+            if session::is_valid_device_address(f.src) {
+                used.insert(f.src);
+            }
+            // A NETWORK claim advertises the claimed address in data[0].
+            if f.msg_type == session::MSG_NETWORK && !f.data.is_empty() {
+                used.insert(f.data[0]);
+            }
+        })?;
+
+        // 2. Candidate addresses: the caller's preference, then a mid-range sweep
+        //    (real devices tend to sit low; we avoid 0 and 0xFF).
+        let candidates = preferred
+            .into_iter()
+            .chain(0x20..=0xEF)
+            .filter(|a| session::is_valid_device_address(*a));
+
+        for addr in candidates {
+            if used.contains(&addr) {
+                continue;
+            }
+            let claim = session::build_frame(
+                session::MSG_NETWORK,
+                session::ADDRESS_BROADCAST,
+                0,
+                0,
+                &session::msg::address_claim(addr, mac),
+            );
+            self.send_frame(&claim)?;
+
+            // 3. Wait the claim timeout; a competing claim for the same address
+            //    from a lower MAC means we lose and must pick another.
+            let mut lost = false;
+            self.read_frames_for(Duration::from_millis(1100), |f| {
+                if f.msg_type == session::MSG_NETWORK
+                    && f.data.len() >= 8
+                    && f.data[0] == addr
+                    && f.data[2..8] < mac[..]
+                {
+                    lost = true;
+                }
+            })?;
+            if !lost {
+                return Ok(addr);
+            }
+            used.insert(addr);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no free CAN address to claim",
+        ))
+    }
+
+    /// Open a `RemoteControl` session to `target` from our claimed `src`: send
+    /// `SESSION_REQUEST_SEED`, wait for the gateway's seed, reply with
+    /// `Encrypt(seed)`, and wait for the open acknowledgement. Resends the seed
+    /// request every 500 ms. Returns `true` once the session is open, `false` on
+    /// timeout (e.g. a device that doesn't gate this command behind a session).
+    pub fn open_session(&mut self, src: u8, target: u8, session: session::SessionId) -> io::Result<bool> {
+        self.stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let seed_req = session::build_frame(
+            session::MSG_REQUEST,
+            src,
+            target,
+            session::SESSION_REQUEST_SEED,
+            &session::msg::request_seed(session),
+        );
+        self.send_frame(&seed_req)?;
+        let mut last_tx = std::time::Instant::now();
+        let mut sent_key = false;
+        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+        let mut buf = [0u8; 4096];
+
+        while std::time::Instant::now() < deadline {
+            let payloads = match self.stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => self.decoder.push(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Vec::new(),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            for p in &payloads {
+                let Some(f) = session::parse_frame(p) else { continue };
+                if f.src != target {
+                    continue;
+                }
+                if !sent_key {
+                    if let Some(seed) = session::msg::parse_seed_response(session, &f) {
+                        let key = session::build_frame(
+                            session::MSG_REQUEST,
+                            src,
+                            target,
+                            session::SESSION_TRANSMIT_KEY,
+                            &session::msg::transmit_key(session, seed),
+                        );
+                        self.stream.write_all(&key)?;
+                        self.stream.flush()?;
+                        sent_key = true;
+                    }
+                } else if session::msg::is_session_open_ack(session, &f) {
+                    return Ok(true);
+                }
+            }
+            if !sent_key && last_tx.elapsed() > Duration::from_millis(500) {
+                self.send_frame(&seed_req)?;
+                last_tx = std::time::Instant::now();
+            }
+        }
+        Ok(false)
+    }
+
+    /// Send one `SESSION_HEARTBEAT` (keeps a session alive; must recur <500 ms).
+    pub fn session_heartbeat(&mut self, src: u8, target: u8, session: session::SessionId) -> io::Result<()> {
+        let f = session::build_frame(
+            session::MSG_REQUEST,
+            src,
+            target,
+            session::SESSION_HEARTBEAT,
+            &session::msg::session_id_only(session),
+        );
+        self.send_frame(&f)
+    }
+
+    /// End a session (`SESSION_END`).
+    pub fn close_session(&mut self, src: u8, target: u8, session: session::SessionId) -> io::Result<()> {
+        let f = session::build_frame(
+            session::MSG_REQUEST,
+            src,
+            target,
+            session::SESSION_END,
+            &session::msg::session_id_only(session),
+        );
+        self.send_frame(&f)
+    }
+
+    /// Send one device `COMMAND` (opcode + data from [`crate::command`]).
+    pub fn send_command(&mut self, src: u8, target: u8, cmd: &Command) -> io::Result<()> {
+        let (opcode, data) = cmd;
+        self.send_frame(&session::build_frame(session::MSG_COMMAND, src, target, *opcode, data))
+    }
+
+    /// High-level one-shot: claim an address (unless `src_override` is set), open
+    /// a `RemoteControl` session to `target`, send `cmd`, note any device
+    /// response, then close the session. This is the full, faithful path the app
+    /// uses for switches / RGB / dimmable commands.
+    pub fn control(
+        &mut self,
+        target: u8,
+        cmd: Command,
+        mac: [u8; 6],
+        src_override: Option<u8>,
+    ) -> io::Result<ControlOutcome> {
+        let sess = session::REMOTE_CONTROL;
+        let src = match src_override {
+            Some(s) => s,
+            None => self.claim_address(mac, None)?,
+        };
+        let session_opened = self.open_session(src, target, sess)?;
+        self.send_command(src, target, &cmd)?;
+
+        // Watch briefly for any frame from the target — its status echo.
+        let mut device_responded = false;
+        self.read_frames_for(Duration::from_millis(800), |f| {
+            if f.src == target {
+                device_responded = true;
+            }
+        })?;
+
+        self.close_session(src, target, sess).ok();
+        Ok(ControlOutcome { src, session_opened, device_responded })
+    }
+
+    /// Drive a movement device (awning/slide/jack) under a live session. Opens a
+    /// `RemoteControl` session, then each ~400 ms tick sends a heartbeat plus a
+    /// `COMMAND` carrying the movement `code`, until `dur` elapses or `stop` is
+    /// set. Always finishes with a stop (`code` 0) and closes the session. The
+    /// gateway also halts the motor within ~1 s of frames ceasing (dead-man).
+    pub fn run_movement_session(
+        &mut self,
+        target: u8,
+        code: u8,
+        dur: Duration,
+        src: u8,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let sess = session::REMOTE_CONTROL;
+        self.open_session(src, target, sess)?;
+
+        let tick = Duration::from_millis(400);
+        let deadline = std::time::Instant::now() + dur;
+        let mut hit_deadline = false;
+        while !stop.load(Relaxed) {
+            if std::time::Instant::now() >= deadline {
+                hit_deadline = true;
+                break;
+            }
+            self.session_heartbeat(src, target, sess)?;
+            self.send_command(src, target, &(0x00, vec![code]))?;
+            let until = (std::time::Instant::now() + tick).min(deadline);
+            while std::time::Instant::now() < until && !stop.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+        // Stop, then end the session.
+        self.send_command(src, target, &(0x00, vec![protocol::MOVE_STOP]))?;
+        self.close_session(src, target, sess).ok();
+        Ok(hit_deadline)
     }
 }

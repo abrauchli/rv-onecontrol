@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use rv_onecontrol::client::Client;
 use rv_onecontrol::protocol::{self, device_by_name};
 use rv_onecontrol::status::{self, Registry, Sample};
-use rv_onecontrol::{config, discover, discover::PORT};
+use rv_onecontrol::{command, config, discover, discover::PORT, session};
 
 /// Control and read a Lippert OneControl / MyRvLink gateway over its local
 /// WiFi (TCP 6969). Join the coach's `MyRV_*` network first.
@@ -19,10 +19,10 @@ struct Cli {
     #[arg(long, global = true)]
     addr: Option<String>,
 
-    /// Command bus id (0xNN). Overrides auto-detection; use if the tool can't
-    /// see the gateway's status stream. Find it via `onecontrol monitor`.
+    /// Source CAN address (0xNN) to use instead of claiming one. Skips the
+    /// address-claim step; handy if claiming is flaky or you know a free address.
     #[arg(long, global = true)]
-    bus: Option<String>,
+    src: Option<String>,
 
     #[command(subcommand)]
     cmd: Command,
@@ -97,6 +97,16 @@ enum Command {
     Dump { name: String, state: OnOff },
     /// COBS-frame and send a raw MyRvLink payload given as hex.
     Raw { hex: String },
+    /// Detect which MyRvLink protocol generation the gateway speaks.
+    ///
+    /// The current app uses "v2" (gateway pushes a 13-byte GatewayInformation
+    /// event carrying the DeviceTableId); older firmware uses the "old-gen"
+    /// protocol this tool's commands are built on. If your commands are silently
+    /// ignored, run this first — it tells you which grammar the coach expects.
+    Probe {
+        #[arg(long, default_value_t = 5)]
+        secs: u64,
+    },
     /// Print decoded payloads from the gateway (debug).
     Monitor {
         #[arg(long, default_value_t = 10)]
@@ -131,10 +141,6 @@ enum InOut {
 
 /// The gateway serves a single client at a time; a connected app blocks us.
 const SINGLE_CLIENT_NOTE: &str = "note:  the gateway serves one client at a time. If the OneControl app is\n       open on a phone/tablet (or another session is connected), close it and retry.";
-
-/// Connected but silent: the gateway took our TCP connection but streamed no
-/// telemetry — almost always because the app holds the single-client session.
-const GATEWAY_SILENT_NOTE: &str = "       The gateway serves ONE client at a time and it went silent, which\n       almost always means the OneControl app is open on your phone/tablet.\n       Close it completely, then retry. (Commands sent now are ignored, and\n       the bus can't be auto-detected without the status stream.)";
 
 fn main() -> ExitCode {
     match Cli::parse().run() {
@@ -198,12 +204,17 @@ impl Cli {
                     eprintln!("unknown device '{name}'");
                     return Ok(ExitCode::FAILURE);
                 };
+                // Show the COMMAND frame the new session path would send, using
+                // an illustrative source address (a real run claims one).
+                let src = self.src.as_deref().and_then(parse_u8).unwrap_or(0x35);
+                let (opcode, data) = command::relay_type1(on);
                 for d in devices {
+                    let wire = session::build_frame(session::MSG_COMMAND, src, d.id, opcode, &data);
                     println!(
-                        "{:<13} {:<3} {}",
+                        "{:<13} {:<3} src=0x{src:02x} {}",
                         d.name,
                         if on { "on" } else { "off" },
-                        hex(&protocol::set_state_wire(d, on))
+                        hex(&wire)
                     );
                 }
                 Ok(ExitCode::SUCCESS)
@@ -211,6 +222,34 @@ impl Cli {
             Command::Raw { hex: h } => {
                 let payload = parse_hex(h)?;
                 self.connect()?.send_payload(&payload)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::Probe { secs } => {
+                let addr = self.addr()?;
+                eprintln!("probing {addr} for {secs}s (which protocol generation?)…");
+                let mut c = Client::connect(&addr)?;
+                let (gw, total, oldgen) = c.probe_generation(Duration::from_secs(*secs))?;
+                if total == 0 {
+                    println!("No data. The gateway serves ONE client — close the OneControl app, then retry.");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                match gw {
+                    Some(p) => {
+                        let table_id = p[4];
+                        println!("Generation: v2 (current app protocol)");
+                        println!("  GatewayInformation: {}", hex(&p));
+                        println!("  DeviceTableId: 0x{table_id:02x}  ProtoVerMajor: 0x{:02x}  DeviceCount: {}", p[1], p[3]);
+                        println!("\nThis coach speaks v2 — this tool's `set`/`awning` commands use the");
+                        println!("OLDER grammar and will be ignored. v2 command support is needed");
+                        println!("(addressing is DeviceTableId 0x{table_id:02x} + device id; state 0x00/0x01).");
+                    }
+                    None => {
+                        println!("Generation: old-gen (this tool's command grammar)");
+                        println!("  {oldgen}/{total} short status frames; no v2 GatewayInformation seen.");
+                        println!("\nCommands should apply. If they don't, the cause is a wrong device id");
+                        println!("or the subscribe-burst precondition — not the protocol generation.");
+                    }
+                }
                 Ok(ExitCode::SUCCESS)
             }
             Command::Monitor {
@@ -251,107 +290,67 @@ impl Cli {
         Client::connect(self.addr()?)
     }
 
-    /// Connect and get a session that's actually streaming to us, then resolve
-    /// the command bus id and current colors.
-    ///
-    /// The gateway serves one client at a time and its slot can linger from a
-    /// previous connection, so a fresh connect sometimes gets silence for a few
-    /// seconds. We retry until it's streaming (or `--bus` makes detection moot).
-    /// The bus itself isn't in the passive stream on this gateway, so it comes
-    /// from `--bus`, else the reference default; the post-command echo confirms
-    /// it (see [`Client::confirm`]).
-    fn connect_active(
-        &self,
-    ) -> io::Result<(Client, u8, std::collections::BTreeMap<u8, [u8; 3]>)> {
-        let override_bus = self.bus.as_deref().and_then(parse_u8);
-        let attempts = if override_bus.is_some() { 1 } else { 4 };
-        let d = protocol::DEFAULT_DEVICE_TABLE_ID;
-        for attempt in 1..=attempts {
-            let mut c = self.connect()?;
-            let (observed, colors, seen) = c.observe(Duration::from_millis(2000))?;
-            let last = attempt == attempts;
-            if seen > 0 || override_bus.is_some() || last {
-                let bus = override_bus.or(observed).unwrap_or(d);
-                if override_bus.is_some() {
-                    eprintln!("bus:   0x{bus:02x} (--bus override)");
-                } else if let Some(b) = observed {
-                    eprintln!("bus:   0x{b:02x} (discovered)");
-                } else if seen > 0 {
-                    eprintln!("bus:   0x{bus:02x} (default; gateway streaming, {seen} frames)");
-                } else {
-                    eprintln!("bus:   0x{bus:02x} (default) — the gateway sent no data.");
-                    eprintln!("{GATEWAY_SILENT_NOTE}");
-                }
-                return Ok((c, bus, colors));
-            }
-            drop(c);
-            eprintln!("wait:  gateway silent (attempt {attempt}/{attempts}); retrying in 1.2s…");
-            std::thread::sleep(Duration::from_millis(1200));
+    /// Resolve our source CAN address: the `--src` override, else claim one the
+    /// way the app does (listen, pick a free address, broadcast a claim).
+    fn resolve_src(&self, c: &mut Client) -> io::Result<u8> {
+        if let Some(s) = self.src.as_deref().and_then(parse_u8) {
+            eprintln!("src:   0x{s:02x} (--src override)");
+            return Ok(s);
         }
-        unreachable!("loop returns on the last attempt")
+        eprintln!("src:   claiming a CAN address (listening ~1s)…");
+        let src = c.claim_address(app_mac(), None)?;
+        eprintln!("src:   0x{src:02x} (claimed)");
+        Ok(src)
     }
 
     /// Apply an action to a device (name or `0xNN`). Colorable lights get
-    /// on/off/brightness/color/rainbow; plain switches get on/off.
+    /// on/off/brightness/color/rainbow; plain switches get on/off. Each command
+    /// opens a RemoteControl session to the device first (the step that was
+    /// missing), then sends the IDS-CAN COMMAND frame.
     fn apply(&self, device: &str, action: &Action) -> io::Result<ExitCode> {
         let Some(devices) = device_by_name(device) else {
             eprintln!("unknown device '{device}' (try: lights, pump, heater, or 0xNN)");
             return Ok(ExitCode::FAILURE);
         };
-        // Connect, wait for a live session, and learn the bus and current color
-        // (to drive on/off/brightness on an RGB light).
-        let (mut c, bus, colors) = self.connect_active()?;
+        let mut c = self.connect()?;
+
+        // For RGB on/brightness we re-assert the current hue, so learn colors
+        // first when the action needs them.
+        let colors = if action.needs_color() {
+            c.observe(Duration::from_millis(1500))?.1
+        } else {
+            std::collections::BTreeMap::new()
+        };
+
+        let src = self.resolve_src(&mut c)?;
         let reg = Registry::default();
-        let mut acted: Vec<u8> = Vec::new();
         for d in devices {
             let is_rgb = colors.contains_key(&d.id) || reg.is_light(d.id);
-            match action {
+            let (cmd, label) = match action {
                 Action::On if is_rgb => {
-                    // Re-assert the current color (or white if off/unknown) so
-                    // the exact hue is preserved — "on" shouldn't recolor it.
                     let rgb = colors.get(&d.id).copied().filter(nonzero).unwrap_or(WHITE);
-                    c.set_rgb(bus, d.id, rgb)?;
-                    println!("0x{:02x} -> ON #{}", d.id, hexcolor(rgb));
+                    (command::rgb_solid(rgb), format!("0x{:02x} -> ON #{}", d.id, hexcolor(rgb)))
                 }
-                Action::Off if is_rgb => {
-                    c.set_rgb_off(bus, d.id)?;
-                    println!("0x{:02x} -> OFF", d.id);
-                }
-                Action::On => {
-                    c.set_state_bus(bus, d, true)?;
-                    println!("{} -> ON", d.name);
-                }
-                Action::Off => {
-                    c.set_state_bus(bus, d, false)?;
-                    println!("{} -> OFF", d.name);
-                }
-                Action::Rainbow => {
-                    c.set_rainbow(bus, d.id)?;
-                    println!("0x{:02x} -> rainbow", d.id);
-                }
+                Action::Off if is_rgb => (command::rgb_off(), format!("0x{:02x} -> OFF", d.id)),
+                Action::On => (command::relay_type1(true), format!("{} -> ON", d.name)),
+                Action::Off => (command::relay_type1(false), format!("{} -> OFF", d.name)),
+                Action::Rainbow => (command::rgb_rainbow(750), format!("0x{:02x} -> rainbow", d.id)),
                 Action::Color(rgb) => {
-                    c.set_rgb(bus, d.id, *rgb)?;
-                    println!("0x{:02x} -> #{}", d.id, hexcolor(*rgb));
+                    (command::rgb_solid(*rgb), format!("0x{:02x} -> #{}", d.id, hexcolor(*rgb)))
                 }
                 Action::Brightness(pct) => {
-                    // No absolute-brightness command was ever captured; for a
-                    // colorable light, brightness *is* scaling its RGB output.
-                    // Take the current hue at full brightness and scale it, so
-                    // 0-100 is absolute and hue-preserving.
-                    let base = colors
-                        .get(&d.id)
-                        .copied()
-                        .and_then(full_hue)
-                        .unwrap_or(WHITE);
+                    let base = colors.get(&d.id).copied().and_then(full_hue).unwrap_or(WHITE);
                     let rgb = scale(base, *pct);
-                    c.set_rgb(bus, d.id, rgb)?;
-                    println!("0x{:02x} -> {pct}% #{}", d.id, hexcolor(rgb));
+                    (command::rgb_solid(rgb), format!("0x{:02x} -> {pct}% #{}", d.id, hexcolor(rgb)))
                 }
-            }
-            acted.push(d.id);
+            };
+            println!("{label}");
+            let sess = rv_onecontrol::session::REMOTE_CONTROL;
+            let opened = c.open_session(src, d.id, sess)?;
+            c.send_command(src, d.id, &cmd)?;
+            report_command(&mut c, d.id, opened)?;
+            c.close_session(src, d.id, sess).ok();
         }
-        // Wait for the gateway to echo the command back — proof it landed.
-        report_confirmation(&mut c, &acted, bus)?;
         Ok(ExitCode::SUCCESS)
     }
 
@@ -404,29 +403,22 @@ impl Cli {
             InOut::Out => "out",
         };
 
-        let (mut c, bus, _) = self.connect_active()?;
+        let mut c = self.connect()?;
+        let src = self.resolve_src(&mut c)?;
 
-        // Ctrl-C flips the flag; run_movement sees it and stops cleanly.
+        // Ctrl-C flips the flag; run_movement_session sees it and stops cleanly.
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let s2 = stop.clone();
         ctrlc::set_handler(move || s2.store(true, std::sync::atomic::Ordering::SeqCst)).ok();
 
-        // Client-chosen 4-byte token (content isn't validated by the gateway).
-        let token = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos().max(1))
-            .unwrap_or(1)
-            .to_le_bytes();
-
         eprintln!(
             "awning 0x{dev:02x} {dir} (code 0x{code:02x}) for {secs:.1}s — Ctrl-C to stop"
         );
-        let completed = c.run_movement(
-            bus,
+        let completed = c.run_movement_session(
             dev,
             code,
             Duration::from_secs_f64(secs),
-            token,
+            src,
             &stop,
         )?;
         if completed {
@@ -539,7 +531,18 @@ fn discover_gateway(fix: bool) -> Option<String> {
                 eprintln!("       {e}");
                 return None;
             }
-            if discover::reachable(discover::CAPTURE_GATEWAY, Duration::from_millis(800)) {
+            // A just-added on-link route has no ARP entry yet, so the first
+            // connect can race resolution and fail. Prime ARP, then re-probe a
+            // few times before giving up.
+            eprintln!("       priming ARP for {}…", discover::CAPTURE_GATEWAY);
+            discover::prime_arp(discover::CAPTURE_GATEWAY);
+            let reached = (0..5).any(|i| {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                discover::reachable(discover::CAPTURE_GATEWAY, Duration::from_millis(800))
+            });
+            if reached {
                 eprintln!(
                     "Found: {}:{PORT} (via new route)",
                     discover::CAPTURE_GATEWAY
@@ -624,6 +627,12 @@ impl Action {
             }
         }
     }
+
+    /// Whether applying this action needs the device's current color (to
+    /// preserve hue): RGB "on" and brightness scaling do.
+    fn needs_color(&self) -> bool {
+        matches!(self, Action::On | Action::Brightness(_))
+    }
 }
 
 const WHITE: [u8; 3] = [0xff, 0xff, 0xff];
@@ -651,21 +660,34 @@ fn scale(rgb: [u8; 3], pct: u8) -> [u8; 3] {
     rgb.map(|c| ((c as u16 * pct as u16 + 50) / 100) as u8)
 }
 
-/// Read briefly for the gateway's echo of a just-sent command and report
-/// whether it landed. The echo also carries the live bus (byte 2), so a
-/// mismatch with the bus we used explains a silent no-op.
-fn report_confirmation(c: &mut Client, devices: &[u8], bus_used: u8) -> io::Result<()> {
-    match c.confirm(devices, Duration::from_millis(1000))? {
-        Some(bus) if bus == bus_used => eprintln!("ok:    gateway confirmed (echo on bus 0x{bus:02x})"),
-        Some(bus) => {
-            eprintln!("note:  gateway echoed on bus 0x{bus:02x}, not the 0x{bus_used:02x} used —");
-            eprintln!("       re-run with `--bus 0x{bus:02x}` so the command takes effect.");
+/// A fixed, locally-administered MAC for our node's address claim (the `0x02`
+/// low bit marks it locally-administered). Low-ish so we tend to win contention.
+fn app_mac() -> [u8; 6] {
+    [0x02, 0x00, 0x4f, 0x43, 0x31, 0x01]
+}
+
+/// Report whether a command's session opened and the device responded. Reads
+/// briefly for any frame from the target — a status echo is evidence the
+/// command was received.
+fn report_command(c: &mut Client, target: u8, session_opened: bool) -> io::Result<()> {
+    if session_opened {
+        eprintln!("ok:    session open (0x{target:02x})");
+    } else {
+        eprintln!("note:  no session ack from 0x{target:02x} — sent the command anyway");
+        eprintln!("       (a latching relay may accept it sessionless; RGB/movement won't).");
+    }
+    let mut responded = false;
+    c.read_frames_for(Duration::from_millis(800), |f| {
+        if f.src == target {
+            responded = true;
         }
-        None => {
-            eprintln!("warn:  no echo from the gateway — the command may not have taken effect.");
-            eprintln!("       If nothing changed, the bus is likely wrong; try `--bus 0xNN`");
-            eprintln!("       (or make sure the OneControl app is fully closed).");
-        }
+    })?;
+    if responded {
+        eprintln!("ok:    device 0x{target:02x} responded (status update seen)");
+    } else {
+        eprintln!("warn:  no response from 0x{target:02x} — it may not have taken effect.");
+        eprintln!("       Check the device id, or that the OneControl app is fully closed");
+        eprintln!("       (the gateway serves one client at a time).");
     }
     Ok(())
 }

@@ -147,3 +147,14 @@ fn decoder_handles_back_to_back_and_split_frames() {
     assert_eq!(hex(&got[0]), "0180d6d40083"); // pump on
     assert_eq!(hex(&got[1]), "0180d6d40080"); // pump off
 }
+
+#[test]
+fn new_can_frame_equals_old_captured_switch() {
+    use rv_onecontrol::{session, command, protocol};
+    // src 0x35 encodes to the captured "bus" byte 0xd6, so the new COMMAND frame
+    // must equal the old set_state_wire (which the capture test pins).
+    let (op, data) = command::relay_type1(true);
+    let new = session::build_frame(session::MSG_COMMAND, 0x35, protocol::LIGHT_CH1.id, op, &data);
+    let old = protocol::set_state_wire(protocol::LIGHT_CH1, true);
+    assert_eq!(new, old, "new session frame must match the captured switch wire");
+}

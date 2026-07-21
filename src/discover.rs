@@ -190,18 +190,35 @@ pub fn reachable(ip: Ipv4Addr, timeout: Duration) -> bool {
 /// Add a link-scoped route to `<net>.0/24` on `iface` (via sudo). `net` is the
 /// first three octets, e.g. `"192.168.1"`. The gateway sits on the same WiFi
 /// L2, so a `dev` (on-link) route — not a `via` route — is what's needed.
+///
+/// Uses `ip route replace`, which creates the route or overwrites an identical
+/// one, so re-running `discover --fix` is idempotent (`ip route add` fails with
+/// "RTNETLINK answers: File exists" the second time).
 pub fn add_link_route(net: &str, iface: &str) -> std::io::Result<()> {
     let dst = format!("{net}.0/24");
     let status = Command::new("sudo")
-        .args(["ip", "route", "add", &dst, "dev", iface])
+        .args(["ip", "route", "replace", &dst, "dev", iface])
         .status()?;
     if status.success() {
         Ok(())
     } else {
         Err(std::io::Error::other(format!(
-            "`sudo ip route add {dst} dev {iface}` failed"
+            "`sudo ip route replace {dst} dev {iface}` failed"
         )))
     }
+}
+
+/// Best-effort: populate the ARP/neighbor cache for `ip` so the first TCP
+/// connect doesn't fail while the kernel is still resolving the L2 address.
+///
+/// A freshly added on-link route has **no** neighbor entry, and `connect()`'s
+/// short timeout can expire before ARP resolves — which is exactly why a manual
+/// `ping` "fixed" it. A single ICMP echo (unprivileged on modern Linux) kicks
+/// off resolution; we ignore its result and let the caller re-probe.
+pub fn prime_arp(ip: Ipv4Addr) {
+    let _ = Command::new("ping")
+        .args(["-c", "1", "-W", "1", &ip.to_string()])
+        .output();
 }
 
 /// Undo `nmcli -t` field escaping (`\:` and `\\`).

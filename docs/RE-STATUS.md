@@ -3,7 +3,228 @@
 Working handoff for picking this back up in a later session. `PROTOCOL.md` is
 the reference spec; this file is the "where we are / what's next" log.
 
-_Last updated: 2026-07-18 (second capture: RGB / leveler / bus id)._
+_Last updated: 2026-07-20 (decoded the IdsCan backend end-to-end — the whole
+grammar is one CAN frame; the "movement transaction" is really the session
+handshake; commands need a live seed/key session. See "Root cause (2026-07-20)"
+directly below — it supersedes the 07-19 hypotheses.)_
+
+## ✅ Root cause (2026-07-20): our frame model is wrong, and commands need a session
+
+Decoding the `OneControl.Direct.IdsCan` backend (assemblies 178 / 105 / 098 /
+091 / 090) resolves both open threads. Three independent findings, all traced to
+`file:line` in `.decompile/src/`:
+
+**1. Every command frame IS a single 29-bit IDS-CAN frame** — not the
+`<len><flag><bus><dev><sub><data>` grammar we modeled. After COBS de-framing the
+layout is `[len][4-byte big-endian CAN-ID | 0x80000000][data…]`
+(`098:1864-1890`). The CAN-ID packs (`091:2693-2702`):
+`((MsgType&0x1C)<<24) | (SrcAddr<<18) | ((MsgType&3)<<16) | (Tgt<<8) | Opcode`.
+So our bytes decode as:
+
+| our name | real meaning |
+|---|---|
+| byte1 "flag" `0x80`/`0x81` | `0x80 | (MsgType&0x1C) | (SrcAddr>>6)` — the `0x81` is just **our source address bit 6 set**, not a protocol flag |
+| byte2 "bus" `0xd6`/`0x2a` | `((SrcAddr&0x3F)<<2) | (MsgType&3)` — low 6 bits of **our claimed CAN source address** + 2-bit message type |
+| byte3 "device" | `TargetAddress` — the device's live CAN node address (correct-ish) |
+| byte4 "sub-index" `0x00`/`0x42-45` | `MessageData` = the **opcode** |
+
+This retro-explains everything: `0xd6→0x35`, `0x2a→0x4a` are two *source
+addresses* the app claimed in two sessions (dynamic J1939-style address claim,
+`091:6985-7167`); the "+2" heuristic worked only because the 2-bit `MsgType`
+field went `0→2` (STATUS→COMMAND) while the source nibble happened to match —
+**fragile and not a real offset**. `DEFAULT_DEVICE_TABLE_ID`/"bus" is a fiction.
+
+**2. The "movement transaction" `0x42/0x43/0x44/0x45` is the SESSION handshake.**
+Those are `SESSION_REQUEST_SEED=66`, `TRANSMIT_KEY=67`, `HEARTBEAT=68`,
+`SESSION_END=69` (`091:3376-3382`), sent as REQUEST (msgtype 128) frames. Our
+captured `begin`/`commit`/`keepalive`/`end` decode exactly: `begin` = REQUEST_SEED
+with SessionID `0x0004`; `commit` = TRANSMIT_KEY with SessionID + a **4-byte key**
+(the "client token" we treated as an opaque id is `SESSION_ID.Encrypt(seed)`).
+The client-side state machine is `SessionClient.TryOpenSession` (`091:12657`):
+send REQUEST_SEED → gateway RESPONDS with a fresh **seed** → client sends
+`Encrypt(seed)` as the key → gateway confirms → `IsOpen=true`, then HEARTBEAT
+every <500 ms (device drops the session after 5 s, `091:8170`).
+
+**3. Commands are silently dropped without an open session.** The command runner
+calls `ActivateSessionAsync(RemoteControl…)` and returns `ErrorDeviceOffline`
+*without transmitting* if it fails (`105:1415-1476`); the PID-write path (RGB /
+brightness) literally spins `while(!session.IsOpen) TryOpenSession()` before it
+will put a byte on the wire (`091:7629-7636`). So: **switch/RGB with no session =
+no-op** (exactly our symptom), and our movement code *does* send the session
+frames but **replays a stale key** against a fresh seed → the session never opens.
+
+### Both blocker assemblies are now RECOVERED (2026-07-20)
+The two assemblies came out empty/absent because `ilspycmd` decompiles the whole
+module as one file and **aborts to 0 bytes on the first crashing type** (a record
+hitting an ILSpy `RecordDecompiler` NRE). Fix: decompile the needed types with
+`ilspycmd -t <FullTypeName>` (per-type, routes around the crash). Recovered
+sources saved under `.decompile/src/*/recovered/`.
+
+- **`SESSION_ID.Encrypt`** — lives in **`IDS.Core.IDS_CAN.SESSION_ID`**, assembly
+  **092** (not a "Types" assembly). It is a **32-round TEA variant** keyed by a
+  per-session-type `Cypher`; **`REMOTE_CONTROL` = id 4, cypher `2976579765`**.
+  Ported verbatim to `src/session.rs` (`SessionId::encrypt`), with the CAN-ID
+  codec and session opcodes. Self-computed reference vectors pin it
+  (`encrypt(0)=0xa935f52d`); **still needs a captured `seed→key` pair to validate
+  against the device.**
+- **`OneControl.Devices` (177)** command values — recovered and they **confirm
+  our captured command bytes were correct all along** (the no-op was the missing
+  session, not the payload):
+  - **Relay Type1** (`LogicalDeviceRelayBasicCommandType1`): `CommandByte=0`,
+    `data[0]` = bits Latch(0x80)+Disconnect(0x02)+State(0x01) ⇒ **ON=0x83 /
+    OFF=0x80** — exactly our capture. (Relay **Type2** instead puts On=1/Off=0 in
+    `CommandByte` with empty data — a device may be either type.)
+  - **RGB** (`LightRgb.LogicalDeviceLightRgbCommand`): `CommandByte=0`, data =
+    `[mode,R,G,B,autoOff,intMSB,intLSB,0]`; mode **Off=0, On=1, Blink=2, Jump3=4,
+    Jump7=5, Fade3=6, Fade7=7, Rainbow=8, Restore=127**. Matches our capture.
+  - **Dimmable** (`LogicalDeviceLightDimmableCommand`): `CommandByte=0`, data =
+    `[cmd, maxBrightness, duration, cyc1MSB, cyc1LSB, cyc2MSB, cyc2LSB, 0]`; cmd
+    Off=0/On=1/Blink=2/Swell=3/Settings=126/Restore=127. **Brightness byte is a
+    raw 0–255 `MaxBrightness`** (index 1), default cycle time 220.
+
+### Client implemented (2026-07-20) — full CAN/session path wired in
+The command path is rebuilt on the CAN-frame model and the session layer:
+- `src/session.rs` — CAN-id codec (`build_frame`/`parse_frame`), `SessionId`
+  + `encrypt`, session/claim message builders. `src/command.rs` — relay/RGB/
+  dimmable command values. `src/client.rs` — `claim_address`, `open_session`
+  (seed→key→ack, 500 ms resend), `session_heartbeat`, `send_command`,
+  `close_session`, `control`, `run_movement_session`. CLI `set`/`on`/`off`/
+  `awning` now claim an address, open a `REMOTE_CONTROL` session, then command;
+  `--bus`/`+2` are gone, replaced by `--src` (optional address override).
+- The new COMMAND frame is **byte-for-byte identical** to the captured switch
+  wire (pinned by `tests/protocol.rs::new_can_frame_equals_old_captured_switch`),
+  so the rebuild is provably consistent with real capture bytes.
+
+**Verified against the decompile + capture (high confidence):** CAN-id codec;
+`encrypt` (TEA variant, REMOTE_CONTROL cypher 2976579765); handshake sequence
+and payload layouts (66→67→ack, 68 heartbeat, 69 end, all BE); command values
+(relay Type1 0x83/0x80, RGB `[mode,R,G,B,…]`, rainbow interval 0x02ee=750 ms);
+address-claim frame + timings (listen 1 s, claim timeout 1 s, session timeout 5 s).
+
+**Still needs the coach to confirm (can't be tested offline):**
+1. **End-to-end**: does the gateway honor our self-claimed source address over
+   the WiFi/CAN bridge, and open the session? The claim + handshake are faithful
+   to the app but unproven against real hardware. This is the one live test that
+   matters now.
+2. **`encrypt` vs. a real `seed→key` pair** — the reference vectors are
+   self-computed; one capture of the app opening a device confirms the algorithm
+   (verify only — the fresh seed means a key still can't be replayed).
+3. **Relay Type1 vs Type2** — we default Type1 (the captured devices). A Type2
+   switch needs `command::relay_type2` (state in the command byte). No
+   device-table detection yet, so the type is currently a guess per device.
+4. **Movement extend + relay/valid bits** — the captured retract used a bare
+   code `0x04`; live forward/extend may need `0x80|relayBit` per device wiring.
+5. **`ProtocolVersion` byte (7)** in the claim — only matters on equal-MAC
+   contention; low risk.
+
+Not implemented (out of scope, not needed to command known ids): device-table
+enumeration for automatic id→type/name mapping — target ids still come from the
+user / the built-in registry.
+
+--- superseded 2026-07-19 hypotheses below (kept for the v2/MyRvLink tables,
+which are accurate for the *other* backend but do not apply to this coach) ---
+
+
+## ⚠️ Major finding (2026-07-19): our captures are the app's IDS-CAN backend, not MyRvLink
+
+**Corrected 2026-07-19 (after the "same exact APK" pushback):** the earlier
+draft of this section claimed the captures were made with an *older app*. That
+was **wrong**. The captures were made with the **same installed app version** —
+the app simply has **multiple direct-connection backends** and used a *different
+one* for this coach than the MyRvLink code first analyzed:
+
+| assembly | backend | grammar | this coach? |
+|---|---|---|---|
+| `OneControl.Direct.MyRvLinkTcpIp` (182) + `MyRvLink` (180) | MyRvLink **v5** over TCP | `<cid16 BE><type><DeviceTableId><state><dev…>` | no (newer gateways) |
+| **`OneControl.Direct.IdsCan` (178) + `IDS.Net.Wifi` (095) + `IDS.Portable.CAN` (098)** | **IDS-CAN bridged over WiFi TCP** | `<vlen><flag 80/81><srcAddr><dev><sub><data>` | **YES — this is our captures** |
+
+Evidence: (1) the capture's phone→gw stream contains **zero** MyRvLink v5 command
+signatures (no valid `MyRvLinkCommandType` at byte[2]; byte[2] is always the
+session bus 0x35/0x4a/0xd4/0xd6/0x28/0x2a) and **zero** 13-byte `GatewayInformation`
+events; (2) `MyRvLinkTcpIp.SendCommandRawAsync` only ever emits `command.Encode()`
+(pure v5) — there is **no** legacy path in MyRvLink, and it *rejects* gateways
+below `Version5`; (3) `OneControl.Direct.IdsCan` uses `SourceAddress` addressing
+(`GetDeviceByAddress`), a `Transmit29`/`TransmitRequestAsync` CAN send path, and
+an explicit **`IdsCanSession.TryOpenSession` → `DeviceSessionOpened`** — matching
+the capture's source-address "bus", circuit ids, and `0x42–0x45` per-device
+transaction. So the capture grammar is **IDS-CAN**, and our crate's model is the
+right protocol for this coach.
+
+### Consequence for the silent no-op (revised prime suspect)
+The IDS-CAN backend opens a **session to a device** before commanding it
+(`TryOpenSession`/`DeviceSessionOpened`). Our tool sends switch/RGB commands
+**without** opening a session (only movement uses the `0x42–0x45` transaction).
+The capture's ~1 Hz 5-frame subscribe burst + the per-device transaction are very
+likely that session machinery — and a command to a device with **no open
+session is probably dropped**. This, not a wrong protocol generation, is now the
+leading explanation. The authoritative spec for our commands is assemblies
+**178 / 098 / 091** (IDS-CAN / RV-C framing), *not* the MyRvLink v5 classes.
+Next: decode `IdsCanSession.TryOpenSession` and the `Transmit29` CAN framing to
+learn the exact session-open bytes and whether commands require it.
+
+--- superseded draft (kept for the v5 reference tables, which are accurate for
+the *MyRvLink* backend but do NOT apply to this coach) ---
+
+The installed app also implements **MyRvLink protocol v5**, whose command grammar
+differs from our captures (this is the OTHER backend, above):
+
+| | Our captures (old-gen; what this crate emits) | Installed app (v2) |
+|---|---|---|
+| Command | `<vlen> <flag 80/81> <bus> <dev> 00 <value>` | `<clientCmdId u16 BE> <cmdType> <deviceTableId> <state> <dev…>` |
+| CmdType byte | `0x80`/`0x81` at index 1 | `MyRvLinkCommandType` at index 2 (ActionSwitch=0x40, Movement=0x41, Dimmable=0x43, Rgb=0x44) |
+| Switch state | `0x83` on / `0x80` off | `0x01` on / `0x00` off |
+| Addressing | per-session `bus` byte + circuit id | one `DeviceTableId` (byte[4] of the `GatewayInformation` event) + device id |
+| Handshake | 5-frame subscribe burst + `0x42–0x45` movement txn | none — gateway pushes `GatewayInformation` (13 B) on connect; client just reads it, then `GetDevices`, then acts |
+| Multi-byte ints | (n/a) | **big-endian** (`enum Endian{Big=0}`) |
+
+Exact v2 layouts (from the decompiled `Encode()`/event classes, cited in
+`.decompile/ANALYSIS.md`):
+- **GatewayInformation event** (13 B): `[0]=0x01 [1]=ProtoVerMajor [2]=Options
+  [3]=DeviceCount [4]=DeviceTableId [5-8]=DeviceTableCrc u32 BE [9-12]=MetaCrc`.
+- **ActionSwitch**: `[0-1]=clientCmdId BE [2]=0x40 [3]=DeviceTableId [4]=state
+  (00/01) [5..]=one-or-more device ids`.
+- **Movement** `RvLinkMovementCommand`: Stop=0, **Forward/extend=2**, Reverse=3,
+  HomeReset=4 (the `0x04` retract we captured), AutoForward=5. Live moves also OR
+  in `0x80` valid + a relay bit (0x10/0x20).
+- **ActionDimmable** `[cid16][0x43][tableId][dev][level…]`; brightness units live
+  in the un-decompiled `OneControl.Devices` (assembly 177 came out empty) — TBD.
+- **Device table** (for auto-mapping): device record `[2]=DeviceType [3]=Instance
+  [4-5]=ProductId [6-11]=MAC`; metadata record `[2-3]=FunctionName u16 BE
+  [4]=FunctionInstance [5]=RawDeviceCapability [6]=IdsCanVersion [7-10]=CircuitId
+  [11-18]=SoftwarePartNumber ASCII`. Kind ← `DeviceType` (Switch=8, RgbLight=13,
+  DimmableLight=20, TankSensor=10, BatteryMonitor=49). Label ← `FunctionName`.
+
+**Correction to an earlier agent claim:** a subagent decoded our capture's
+GW→phone stream, tallied byte[0] against the v2 `MyRvLinkEventType` enum, saw
+plausible names (DimmableLightStatus/GatewayInformation/RvStatus) and concluded
+"the live gateway speaks v2." **This was a false positive.** Validating frame
+*length*, there are **zero** real 13-byte `GatewayInformation` events in either
+capture — the "GatewayInformation" hits are 4-byte `01 03 <id> <val>` old-gen
+device-value frames that merely start with `0x01`. **Both captures are old-gen
+in both directions and internally consistent.** So the captured coach spoke
+old-gen; the captures were made with an *older* app than the one installed now.
+
+### What this means for the silent no-op (the open question)
+The captures (this coach, a working app session) are old-gen, so our old-gen
+command model should work **if the coach still speaks old-gen**. It doesn't, so
+either (a) the coach's gateway now speaks **v2** (the app was upgraded old→v2
+between capture time and now; the gateway may have been too), or (b) a bug in our
+old-gen path: wrong device id (`0x6a` isn't the RGB light — `0xa6` was; the side
+awning may not be `0xe9`), the **subscribe-burst precondition** we never send
+(and our hardcoded burst uses the stale bus `0x35`), or a wrong per-session bus.
+
+**This cannot be resolved from static artifacts** — it needs one live test on the
+coach:
+1. `onecontrol monitor --secs 5` and look for a **13-byte payload starting with
+   `0x01`** (a v2 `GatewayInformation`). Present ⇒ coach speaks **v2** ⇒ implement
+   the v2 grammar above. Absent ⇒ coach speaks **old-gen** ⇒ the no-op is (b):
+   add the subscribe burst on the correct session bus / fix the device ids.
+2. Either way, send one real command and watch for its echo/ack (old-gen: the
+   `08 03 <id>`-family echo we already use; v2: a `DeviceCommand` event, byte[0]
+   `0x02`, same clientCmdId).
+
+_(Original 2026-07-18 status below is still accurate for the old-gen protocol.)_
+
 
 ## TL;DR
 
