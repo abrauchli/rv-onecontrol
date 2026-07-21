@@ -55,6 +55,11 @@ enum Command {
         device: String,
         /// Action: on|off|rainbow|<0-100>|#RRGGBB (or bare RRGGBB).
         action: String,
+        /// Force the command type instead of auto-detecting: relay|relay2|
+        /// dimmable|rgb. Use to find what a device wants, e.g. if `on` opens a
+        /// session but nothing happens, try `--kind dimmable`.
+        #[arg(long)]
+        kind: Option<String>,
     },
     /// Turn a device on (shortcut for `set <name> on`; RGB-aware).
     On { name: String },
@@ -163,8 +168,8 @@ fn main() -> ExitCode {
 impl Cli {
     fn run(&self) -> io::Result<ExitCode> {
         match &self.cmd {
-            Command::On { name } => self.apply(name, &Action::On),
-            Command::Off { name } => self.apply(name, &Action::Off),
+            Command::On { name } => self.apply(name, &Action::On, None),
+            Command::Off { name } => self.apply(name, &Action::Off, None),
             Command::Awning {
                 device,
                 direction,
@@ -172,8 +177,8 @@ impl Cli {
                 code,
                 yes,
             } => self.awning(device, *direction, *secs, code.as_deref(), *yes),
-            Command::Set { device, action } => match Action::parse(action) {
-                Some(a) => self.apply(device, &a),
+            Command::Set { device, action, kind } => match Action::parse(action) {
+                Some(a) => self.apply(device, &a, kind.as_deref()),
                 None => {
                     eprintln!("bad action '{action}' (expected on|off|rainbow|0-100|#RRGGBB)");
                     Ok(ExitCode::FAILURE)
@@ -265,7 +270,26 @@ impl Cli {
                 if *raw {
                     c.read_raw_for(dur, |b| println!("{}", hex(b)))?;
                 } else {
-                    c.read_payloads_for(dur, |p| println!("{}", hex(p)))?;
+                    // Decode each frame and tally the source addresses seen —
+                    // those are the live devices on this coach right now.
+                    let mut sources: BTreeMap<u8, u32> = BTreeMap::new();
+                    c.read_frames_for(dur, |f| {
+                        *sources.entry(f.src).or_default() += 1;
+                        println!(
+                            "{:>3}->{:<3} {:<8} op=0x{:02x} {}",
+                            f.src,
+                            f.target,
+                            msgtype_name(f.msg_type),
+                            f.opcode,
+                            hex(&f.data)
+                        );
+                    })?;
+                    eprintln!("\nlive source addresses (candidate device ids):");
+                    for (src, n) in &sources {
+                        eprintln!("  0x{src:02x}  ({n} frames)");
+                    }
+                    eprintln!("target one with e.g. `onecontrol set 0x{:02x} on --kind dimmable`",
+                        sources.keys().next().copied().unwrap_or(0));
                 }
                 Ok(ExitCode::SUCCESS)
             }
@@ -307,16 +331,22 @@ impl Cli {
     /// on/off/brightness/color/rainbow; plain switches get on/off. Each command
     /// opens a RemoteControl session to the device first (the step that was
     /// missing), then sends the IDS-CAN COMMAND frame.
-    fn apply(&self, device: &str, action: &Action) -> io::Result<ExitCode> {
+    fn apply(&self, device: &str, action: &Action, kind: Option<&str>) -> io::Result<ExitCode> {
         let Some(devices) = device_by_name(device) else {
             eprintln!("unknown device '{device}' (try: lights, pump, heater, or 0xNN)");
             return Ok(ExitCode::FAILURE);
         };
+        if let Some(k) = kind {
+            if command_for_kind(k, action, [0, 0, 0]).is_none() {
+                eprintln!("bad --kind '{k}' (expected relay|relay2|dimmable|rgb)");
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         let mut c = self.connect()?;
 
         // For RGB on/brightness we re-assert the current hue, so learn colors
         // first when the action needs them.
-        let colors = if action.needs_color() {
+        let colors = if action.needs_color() && kind.is_none() {
             c.observe(Duration::from_millis(1500))?.1
         } else {
             std::collections::BTreeMap::new()
@@ -325,8 +355,13 @@ impl Cli {
         let src = self.resolve_src(&mut c)?;
         let reg = Registry::default();
         for d in devices {
+            // An explicit --kind overrides auto-detection (for RE / probing).
+            let forced = kind.and_then(|k| {
+                let rgb = colors.get(&d.id).copied().filter(nonzero).unwrap_or(WHITE);
+                command_for_kind(k, action, rgb).map(|cmd| (cmd, format!("0x{:02x} -> {k} {action:?}", d.id)))
+            });
             let is_rgb = colors.contains_key(&d.id) || reg.is_light(d.id);
-            let (cmd, label) = match action {
+            let (cmd, label) = if let Some(fc) = forced { fc } else { match action {
                 Action::On if is_rgb => {
                     let rgb = colors.get(&d.id).copied().filter(nonzero).unwrap_or(WHITE);
                     (command::rgb_solid(rgb), format!("0x{:02x} -> ON #{}", d.id, hexcolor(rgb)))
@@ -343,7 +378,7 @@ impl Cli {
                     let rgb = scale(base, *pct);
                     (command::rgb_solid(rgb), format!("0x{:02x} -> {pct}% #{}", d.id, hexcolor(rgb)))
                 }
-            };
+            }};
             println!("{label}");
             let sess = rv_onecontrol::session::REMOTE_CONTROL;
             let opened = c.open_session(src, d.id, sess)?;
@@ -414,13 +449,20 @@ impl Cli {
         eprintln!(
             "awning 0x{dev:02x} {dir} (code 0x{code:02x}) for {secs:.1}s — Ctrl-C to stop"
         );
-        let completed = c.run_movement_session(
+        let (completed, opened) = c.run_movement_session(
             dev,
             code,
             Duration::from_secs_f64(secs),
             src,
             &stop,
         )?;
+        if opened {
+            eprintln!("ok:    session open (0x{dev:02x})");
+        } else {
+            eprintln!("warn:  no session opened at 0x{dev:02x} — movement REQUIRES a session,");
+            eprintln!("       so nothing moved. That address likely isn't this awning. Run");
+            eprintln!("       `onecontrol monitor` to see the live device addresses.");
+        }
         if completed {
             println!("0x{dev:02x} {dir}: done ({secs:.1}s), stopped");
         } else {
@@ -601,6 +643,7 @@ fn wifi(action: &Option<WifiAction>) -> io::Result<ExitCode> {
 
 /// What to do to a device. `on|off` apply to any device; the rest need an RGB
 /// light. Parsed from the `set` action argument.
+#[derive(Debug)]
 enum Action {
     On,
     Off,
@@ -666,6 +709,28 @@ fn app_mac() -> [u8; 6] {
     [0x02, 0x00, 0x4f, 0x43, 0x31, 0x01]
 }
 
+/// Build a command from an explicit `--kind` (bypassing auto-detection), so a
+/// device's real type can be probed. `rgb` is the color to use for `on`/color.
+fn command_for_kind(kind: &str, action: &Action, rgb: [u8; 3]) -> Option<command::Command> {
+    let on = matches!(action, Action::On) || matches!(action, Action::Brightness(p) if *p > 0);
+    match kind.to_ascii_lowercase().as_str() {
+        "relay" | "switch" => Some(command::relay_type1(on)),
+        "relay2" => Some(command::relay_type2(on)),
+        "dimmable" | "dim" => Some(match action {
+            Action::Off => command::dimmable(0),
+            Action::Brightness(p) => command::dimmable(((*p as u16 * 255 + 50) / 100) as u8),
+            _ => command::dimmable(255),
+        }),
+        "rgb" => Some(match action {
+            Action::Off => command::rgb_off(),
+            Action::Rainbow => command::rgb_rainbow(750),
+            Action::Color(c) => command::rgb_solid(*c),
+            _ => command::rgb_solid(rgb),
+        }),
+        _ => None,
+    }
+}
+
 /// Report whether a command's session opened and the device responded. Reads
 /// briefly for any frame from the target — a status echo is evidence the
 /// command was received.
@@ -715,6 +780,17 @@ fn parse_rgb(s: &str) -> Option<[u8; 3]> {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn msgtype_name(t: u8) -> &'static str {
+    match t {
+        session::MSG_NETWORK => "NETWORK",
+        session::MSG_REQUEST => "REQUEST",
+        session::MSG_RESPONSE => "RESPONSE",
+        session::MSG_COMMAND => "COMMAND",
+        131 => "EXT_STAT",
+        _ => "?",
+    }
 }
 
 fn parse_hex(s: &str) -> io::Result<Vec<u8>> {

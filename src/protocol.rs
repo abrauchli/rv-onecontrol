@@ -213,11 +213,15 @@ pub fn set_rainbow_wire(bus: u8, device: u8) -> Vec<u8> {
 // leveler: Stop=0, Forward=2, Reverse=3, HomeReset=4, AutoForward=5. Awning
 // retract used HomeReset (0x04) — verified. Extend was **not** captured.
 
-/// Movement codes (first value byte). `IN`/retract is verified; `OUT`/extend is
-/// inferred (Forward) and unconfirmed — see `docs/PROTOCOL.md`.
+/// Movement data byte for a **Type1 H-bridge** mover (awning/slide/jack): the
+/// value is a relay-energize bitfield in `data[0]` of a `COMMAND` (opcode 0),
+/// per the recovered `LogicalDeviceRelayHBridgeMomentaryCommandType1` (assembly
+/// 177): `Relay1=0x01`, `Relay2=0x04`. For an awning, Relay1=Forward=**extend**,
+/// Relay2=Reverse=**retract**. Retract (`0x04`) matches the capture; extend
+/// (`0x01`) is from the decompile and still unconfirmed live.
 pub const MOVE_STOP: u8 = 0x00;
-pub const MOVE_OUT: u8 = 0x02; // Forward — inferred extend, UNVERIFIED
-pub const MOVE_IN: u8 = 0x04; // HomeReset — verified awning retract
+pub const MOVE_OUT: u8 = 0x01; // Relay1 / Forward — extend
+pub const MOVE_IN: u8 = 0x04; // Relay2 / Reverse — verified awning retract
 
 /// Transaction sub-opcodes on the op-`28` bus.
 const TXN_BEGIN: u8 = 0x42;

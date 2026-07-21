@@ -51,6 +51,12 @@ pub const SESSION_TRANSMIT_KEY: u8 = 67;
 pub const SESSION_HEARTBEAT: u8 = 68;
 pub const SESSION_END: u8 = 69;
 
+/// REQUEST opcode 2 — the in-motion-lockout disarm the app broadcasts before
+/// moving a hazardous device (awning/slide/jack). Payload is the magic `0x55`
+/// then `0xAA` (`IDS.Portable.LogicalDevice` `SendDisableInMotionLockoutCommand`,
+/// 105:135). A no-op if the bus isn't in a lockout; lights are never gated by it.
+pub const REQUEST_DISABLE_LOCKOUT: u8 = 2;
+
 /// A `SESSION_ID`: its 16-bit id and the secret `Cypher` that seeds `encrypt`
 /// (`IDS.Core.IDS_CAN.SESSION_ID`, assembly 092). Device commands use
 /// [`REMOTE_CONTROL`].

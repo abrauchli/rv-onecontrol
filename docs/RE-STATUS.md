@@ -121,6 +121,55 @@ Not implemented (out of scope, not needed to command known ids): device-table
 enumeration for automatic id→type/name mapping — target ids still come from the
 user / the built-in registry.
 
+### Live validation on the coach (2026-07-20) — core protocol CONFIRMED
+First run against the real gateway (`MyRV_20218F1191800116`):
+- **RGB accent light `0xa6`: `rainbow` and `off` physically worked.** This proves
+  the whole chain end-to-end on hardware — address claim, the seed→`encrypt(seed)`
+  →key handshake, and the COMMAND frame. **`encrypt` is validated against a real
+  device** (not just self-computed vectors).
+- **Interior "lights" `0x67`/`0x70` did not actuate.** `0x67` *opened a session*
+  and responded but the `relay_type1` command did nothing → almost certainly a
+  **dimmable light, not a basic switch** (needs `command::dimmable`). `0x70` did
+  not open a session → **stale address** (nothing lives there now).
+- **Awning did not move** — see the movement section below.
+- Takeaway: the protocol layer is solved; remaining failures are **device
+  identification** (right address + right command type per device), which needs
+  either the device table or per-device probing. Added diagnostics for this:
+  `set … --kind relay|relay2|dimmable|rgb` (force a command type) and a decoded
+  `monitor` that tallies live source addresses (the real device ids right now).
+
+### H-bridge movement (awning/slide/jack) — full layout (2026-07-20)
+Movement is **not** a special path: it is an ordinary `COMMAND` (130) frame to
+the mover's address under a `RemoteControl` session, from the recovered
+`LogicalDeviceRelayHBridgeMomentaryCommand*` (assembly 177). Two generations
+(picked by DEVICE_TYPE in the H-bridge factory):
+- **Type1** (DEVICE_TYPE 6): `CommandByte = 0`, `data[0]` is a relay bitfield —
+  `Relay1 = 0x01`, `Relay2 = 0x04`, `ClearFault = 0x40`, Stop = `0x00`. For an
+  **awning** (FUNCTION_CLASS not special-cased): Relay1 = Forward = **extend**,
+  Relay2 = Reverse = **retract**. So retract = `data [0x04]` (matches the
+  capture), extend = `data [0x01]`. **The old `MOVE_OUT = 0x02` was wrong** (it
+  sets neither relay bit → Stop); fixed to `0x01` in `protocol.rs`.
+- **Type2** (DEVICE_TYPE 33): direction is the `CommandByte` (Forward=1, Reverse=2,
+  Stop=0, HomeReset=4, …) with **empty data** — a completely different frame.
+- Re-send the direction every ≤500 ms (firmware dead-man auto-stops at 800 ms);
+  on release send Stop ~5×. Our 400 ms tick is fine.
+
+**In-motion-lockout disarm (the awning-specific precondition).** Before moving a
+hazardous device the app broadcasts two `REQUEST` (128) frames, opcode 2, to the
+broadcast address (0x00), payload `0x55` then `0xAA`
+(`SendDisableInMotionLockoutCommand`, 105:135), throttled to once / 5 s. Lights
+are never gated by this; movers are — so a live lockout accepts the session and
+COMMAND but refuses to energize the relay, which uniquely explains "RGB worked,
+awning didn't." Implemented as `Client::disable_in_motion_lockout`, sent at the
+start of a movement and refreshed every 4 s.
+
+**Awning still-open items (need the coach):** the verified awning address is
+**`0xf4`** (the captured patio awning, provably Type1); `0xe9` ("side") was always
+a guess. Test order: aim the known-good retract (`opcode 0, data [0x04]`) at
+`0xf4`; if it moves, the earlier failure was the wrong address (and/or the now-
+added lockout disarm). Then resolve the real side-awning address + its DEVICE_TYPE
+(Type1 vs Type2) from the device table.
+
 --- superseded 2026-07-19 hypotheses below (kept for the v2/MyRvLink tables,
 which are accurate for the *other* backend but do not apply to this coach) ---
 

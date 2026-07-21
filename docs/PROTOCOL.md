@@ -12,6 +12,17 @@ and on again.
 > This file is kept as the capture-derived analysis and the device/telemetry
 > object model, which remain accurate.
 
+> ⚠️ **The command/bus/movement *model* below was also superseded (2026-07-20).**
+> The captured **bytes** in every table here are correct, but their
+> *interpretation* was not: the whole grammar is a single **29-bit IDS-CAN
+> frame** (`[len][4-byte big-endian CAN-id][data]`), and commands require an
+> open **RemoteControl session** (a seed→key handshake) first. So "the `80 d6`
+> handle", "the per-session bus id / status-bus + 2", and "the movement
+> begin/commit/end transaction" are all misreadings — corrected inline below and
+> authoritatively in **`RE-STATUS.md` (Root cause, 2026-07-20)** + `src/session.rs`
+> / `src/command.rs`. The device-id, telemetry, and part-number sections remain
+> accurate.
+
 ## Capture & decryption
 
 - Source: `onecontrol_lights_onoff_waterpump_onoff_waterheater_onoff.pcapng`,
@@ -45,10 +56,10 @@ frame is bracketed on both sides, so the app's output looks like:
 ```
 
 Observed frames never contain an internal `0x00`, which is why a plain
-split-on-`0x00` recovers them cleanly. Whether the gateway escapes payload
-`0x00` bytes (e.g. COBS) could not be determined — no frame that needed it
-appeared. `frame::encode` refuses to emit a frame containing `0x00` rather than
-risk a mis-parse.
+split-on-`0x00` recovered them cleanly in the capture. (Later resolved by the
+decompile: the gateway **does** encode payload `0x00` bytes — the transport is a
+custom **COBS** variant, so an embedded zero like an empty-tank reading is packed,
+not lost. See `APP-INTERNALS.md` and `src/cobs.rs`.)
 
 Each frame's first byte looks like an opcode; the high nibble and a following
 length-ish byte recur (`4301`, `4108`, `4308`, `c304`, `4003`, `4708`, `4502`…).
@@ -69,7 +80,8 @@ c3040135400160
 ```
 
 Replaying it keeps status flowing. It is not required just to send a one-off
-command. Captured verbatim in `protocol::KEEPALIVE_FRAMES`.
+command (it's the app's telemetry **subscription**, not a command precondition).
+Captured verbatim in `protocol::SUBSCRIBE_PAYLOADS`.
 
 ## Device set-state command (`44 01`)
 
@@ -230,47 +242,47 @@ question ("is `80 d6` per-session?" — **yes**).
 
 ### General command layout
 
-Every phone→gateway command is:
+The capture generalized the frame to:
 
 ```
 <vlen> <flag> <bus> <device-id> 0x00 <value…>
- │      │      │     │           │    └ exactly <vlen> value bytes
- │      │      │     │           └ constant separator
- │      │      │     └ device/circuit id
- │      │      └ session bus id (see below)
- │      └ flag byte: 0x80 (first capture) / 0x81 (this capture)
- └ number of value bytes after the separator
 ```
 
-- **`vlen` = value length.** on/off → `01` (one state byte); RGB → `08` (eight
-  value bytes). This is what made `01 80 d6 …` look like a fixed prefix — the
-  `01` was just "one value byte."
-- on/off value: `0x83` (on) / `0x80` (off), as before.
-
-### The bus id (byte 3) is per-session — and derivable
-
-Byte 3 was `0xd6` in the first capture and `0x2a` in this one; it is reassigned
-each session. It is **not** the gateway's device id and not otherwise constant.
-But the gateway continuously broadcasts per-device status in a sibling frame
-family:
+⚠️ **Corrected (2026-07-20): this is one IDS-CAN frame.** After the `<vlen>` data
+-length byte, `<flag> <bus> <device-id> 0x00` is the **4-byte big-endian CAN-id**
+(with the extended-id bit `0x80` set on the MSB), which unpacks as:
 
 ```
-<len> <0x80|0x81> <status-bus> <device> <0x11|0x31> 0x00 <val…>
+<vlen> [ msgType | src ][ src | msgType ][ target ][ opcode ]  <value…>
 ```
 
-and, verified across **both** captures, the command bus id equals the
-**status-bus + 2**:
+- `<flag>` (`0x80`/`0x81`) = `0x80 | (msgType & 0x1C) | (src >> 6)` — the low bit
+  is **our source-address bit 6**, not a protocol flag.
+- `<bus>` (`0xd6`/`0x2a`) = `((src & 0x3F) << 2) | (msgType & 3)` — the low 6 bits
+  of **our claimed CAN source address** plus the 2-bit message type. **Not** a
+  "bus" or table id.
+- `<device-id>` = the **target device's CAN node address** (this part was right).
+- `0x00` = the **opcode** (`CommandByte`); for switch/RGB/dimmable it is `0`.
+- `<value…>` = the command payload (relay `0x83`/`0x80`, RGB `[mode,R,G,B,…]`).
 
-| capture | status-bus (broadcast) | command bus (byte 3) |
-|---------|------------------------|----------------------|
-| first   | `0xd4`                 | `0xd6`               |
-| second  | `0x28`                 | `0x2a`               |
+So `0xd6` vs `0x2a` across the two captures is just two **source addresses** the
+app claimed (`0x35`, `0x4a`) — a dynamic J1939-style claim, not a session handle.
 
-A client learns it passively within ~2 s of connecting by taking the most
-common `status-bus` and adding 2. Implemented in
-`Client::discover_bus_id`; the CLI auto-detects it for every command.
-(The parallel `0x11`/`0x31` marker distinguishes analog vs. digital status; a
-third channel with byte 3 `0x4a`/`0x35` carries metadata/analog and is skipped.)
+### The "bus id (byte 3) = status-bus + 2" heuristic — a coincidence
+
+The old model derived the command "bus" from the gateway's status broadcasts by
+adding 2:
+
+| capture | status-bus (broadcast) | command "bus" (byte 3) |
+|---------|------------------------|------------------------|
+| first   | `0xd4`                 | `0xd6`                 |
+| second  | `0x28`                 | `0x2a`                 |
+
+⚠️ **Corrected:** the "+2" is the 2-bit **message-type** field in that composite
+byte going `STATUS → COMMAND`, and it only lined up because the source-address
+nibble happened to match. It is not a real offset. The current client instead
+**claims its own source address** and builds the CAN-id directly
+(`session::can_id_wire`); `discover_bus_id`/`--bus` are gone (replaced by `--src`).
 
 ### RGB lights (`ActionRgb`) — verified
 
@@ -331,14 +343,11 @@ movement enum below) is the leveler's manual-mode jog.
 
 The two patio awnings (main `0xf4`, side `0xe9`) are **held** commands: the motor
 runs only while the phone keeps sending frames, and the gateway stops it within
-~1 s of them ceasing (a dead-man's switch). Each ~0.5 s tick sends two frames —
-a **move** on the command bus and a **keepalive** on the transaction bus
-(command bus − 2) — bracketed by a begin/commit/end handshake. Retracting one
-awning (verified, `bus 0x2a`, code `0x04`):
+~1 s of them ceasing (a dead-man's switch). Retracting one awning (`0xf4`):
 
 ```
 begin      02 81 28 f4 42 00 04
-commit     06 81 28 f4 43 00 04 <4-byte client token>   (token content unvalidated)
+commit     06 81 28 f4 43 00 04 <4-byte client token>
 … every ~0.5 s while held …
 keepalive  02 81 28 f4 44 00 04
 move       01 81 2a f4 00 04
@@ -347,12 +356,24 @@ stop       01 81 2a f4 00 00
 end        02 81 28 f4 45 00 04
 ```
 
-The code byte `0x04` is the app's `RvLinkMovementCommand` (`Stop=0, Forward=2,
-Reverse=3, HomeReset=4, AutoForward=5`) — retract = `HomeReset`. **Only retract
-(`in`) was captured**; extend (`out`) is inferred as `Forward` (`0x02`) and is
-unconfirmed, so the CLI gates `out` behind `--yes`. Both frame families and the
-bus−2 rule are pinned in `tests/protocol.rs`; implemented as
-`movement_*_wire` / `Client::run_movement` and the `awning` CLI command.
+⚠️ **Corrected (2026-07-20): the "transaction" is the SESSION handshake.** Those
+opcodes `0x42/0x43/0x44/0x45` (66/67/68/69) are `SESSION_REQUEST_SEED /
+TRANSMIT_KEY / HEARTBEAT / END` — the generic IDS-CAN RemoteControl session, not
+a movement-specific transaction. `begin` decodes as a `REQUEST` (the `28` byte is
+`src 0x4a` + msg-type REQUEST) to `0xf4` with opcode `0x42`, data = session id
+`0x0004`; the `commit`'s "4-byte token" is the `Encrypt(seed)` **key**. The
+`move`/`stop` frames are ordinary `COMMAND`s (opcode `0`) to `0xf4`.
+
+The move byte `0x04` is **not** `HomeReset` — it is the **H-bridge relay
+bitfield** in `data[0]` (`LogicalDeviceRelayHBridgeMomentaryCommandType1`,
+assembly 177): `Relay1 = 0x01`, `Relay2 = 0x04`, Stop = `0x00`. For an awning,
+Relay1 = Forward = **extend**, Relay2 = Reverse = **retract** → retract = `0x04`
+(this capture), extend = `0x01` (the old `0x02` was wrong — it sets no relay bit
+→ Stop). A **Type2** H-bridge (DEVICE_TYPE 33) instead puts the direction in the
+*opcode* with empty data. Movement also needs the **in-motion-lockout disarm**
+broadcast (`REQUEST` opcode 2, target `0x00`, payload `0x55`/`0xAA`) before the
+relay will energize. Implemented as `Client::run_movement_session` +
+`disable_in_motion_lockout`; see RE-STATUS.md "H-bridge movement (2026-07-20)".
 
 ### Device table with part numbers (finally captured)
 

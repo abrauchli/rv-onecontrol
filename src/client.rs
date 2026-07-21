@@ -479,6 +479,25 @@ impl Client {
         self.send_frame(&session::build_frame(session::MSG_COMMAND, src, target, *opcode, data))
     }
 
+    /// Broadcast the in-motion-lockout disarm the app sends before moving a
+    /// hazardous device (awning/slide/jack): two `REQUEST` frames to the
+    /// broadcast address carrying `0x55` then `0xAA`. A no-op when the bus isn't
+    /// in a lockout; lights/relays are never gated by it. Refresh every ≤5 s
+    /// while moving (the app throttles it to once per 5 s).
+    pub fn disable_in_motion_lockout(&mut self, src: u8) -> io::Result<()> {
+        for magic in [0x55u8, 0xAA] {
+            let f = session::build_frame(
+                session::MSG_REQUEST,
+                src,
+                session::ADDRESS_BROADCAST,
+                session::REQUEST_DISABLE_LOCKOUT,
+                &[magic],
+            );
+            self.send_frame(&f)?;
+        }
+        Ok(())
+    }
+
     /// High-level one-shot: claim an address (unless `src_override` is set), open
     /// a `RemoteControl` session to `target`, send `cmd`, note any device
     /// response, then close the session. This is the full, faithful path the app
@@ -515,6 +534,9 @@ impl Client {
     /// `COMMAND` carrying the movement `code`, until `dur` elapses or `stop` is
     /// set. Always finishes with a stop (`code` 0) and closes the session. The
     /// gateway also halts the motor within ~1 s of frames ceasing (dead-man).
+    ///
+    /// Returns `(hit_deadline, session_opened)`. A movement device that never
+    /// opens a session almost certainly isn't at `target` — the address is wrong.
     pub fn run_movement_session(
         &mut self,
         target: u8,
@@ -522,10 +544,13 @@ impl Client {
         dur: Duration,
         src: u8,
         stop: &std::sync::atomic::AtomicBool,
-    ) -> io::Result<bool> {
+    ) -> io::Result<(bool, bool)> {
         use std::sync::atomic::Ordering::Relaxed;
         let sess = session::REMOTE_CONTROL;
-        self.open_session(src, target, sess)?;
+        let session_opened = self.open_session(src, target, sess)?;
+        // Unlock hazardous-mover gating before commanding the relay.
+        self.disable_in_motion_lockout(src)?;
+        let mut last_disarm = std::time::Instant::now();
 
         let tick = Duration::from_millis(400);
         let deadline = std::time::Instant::now() + dur;
@@ -534,6 +559,10 @@ impl Client {
             if std::time::Instant::now() >= deadline {
                 hit_deadline = true;
                 break;
+            }
+            if last_disarm.elapsed() > Duration::from_secs(4) {
+                self.disable_in_motion_lockout(src)?;
+                last_disarm = std::time::Instant::now();
             }
             self.session_heartbeat(src, target, sess)?;
             self.send_command(src, target, &(0x00, vec![code]))?;
@@ -545,6 +574,6 @@ impl Client {
         // Stop, then end the session.
         self.send_command(src, target, &(0x00, vec![protocol::MOVE_STOP]))?;
         self.close_session(src, target, sess).ok();
-        Ok(hit_deadline)
+        Ok((hit_deadline, session_opened))
     }
 }

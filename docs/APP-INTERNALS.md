@@ -9,6 +9,18 @@ and names the protocol we captured.
 > installing it — only reading metadata. The APK/DLLs are proprietary Lippert
 > code and are **not** committed to this repo.
 
+> ⚠️ **Superseded in part (2026-07-20) — read `RE-STATUS.md` first.** This file's
+> transport/COBS/CRC and device-vocabulary findings are correct. But two later
+> corrections overturn claims below: (1) this coach uses the **`OneControl.Direct.
+> IdsCan`** backend, **not MyRvLink** — the app has multiple direct backends and
+> chose IdsCan for this gateway; the `MyRvLink*` classes are a *different* backend
+> (newer gateways). (2) The whole command frame is one **29-bit IDS-CAN frame**:
+> the byte this file calls `DeviceTableId` (`0xd6`) is actually part of the CAN-id
+> (message-type + our source-address low bits), and the `MyRvLinkCommandType`
+> opcode list is the MyRvLink backend's — the IdsCan backend uses `CommandByte`
+> in the CAN-id and puts the command value in the payload. See RE-STATUS.md
+> "Root cause (2026-07-20)" and `src/session.rs` for the authoritative model.
+
 ## The app is .NET MAUI (Xamarin), and it names our protocol
 
 The app is C#/.NET (mono runtime: `libmonosgen-2.0.so`, assemblies packed
@@ -18,10 +30,13 @@ the assembly blob (441 DLLs) surfaces the whole stack by name:
 - `IDS.Core.IDS_CAN.dll`, `IDS.Core.IDS_CAN.Descriptors.dll` — the **IDS-CAN**
   protocol and its device/function descriptors. IDS-CAN is Lippert's RV-C-style
   vehicle bus; the gateway bridges it to TCP.
-- `OneControl.Direct.MyRvLink.dll` — the **MyRvLink** direct-connection client.
-  This is the exact protocol our capture used (the coach AP is `MyRV_*`, TCP
-  6969). Class names: `DirectConnectionMyRvLink`, `MyRvLinkCommand`,
-  `MyRvLinkDeviceTracker`, `MyRvLinkSessionManager`.
+- `OneControl.Direct.IdsCan.dll` — the **IDS-CAN-over-TCP** direct client, and
+  **this is the backend our coach actually uses** (`DirectConnectionIdsCan`,
+  `IdsCanSession`, `IdsCanCommandRunner`). Corrected 2026-07-19; see RE-STATUS.md.
+- `OneControl.Direct.MyRvLink.dll` — the MyRvLink direct client
+  (`DirectConnectionMyRvLink`, `MyRvLinkCommand`, `MyRvLinkSessionManager`). A
+  **different** backend for newer gateways (MyRvLink v5 over TCP) — *not* what
+  this coach speaks, though it shares the device-model semantics below.
 - `IDS.Net.Wifi.dll` — the Wi-Fi transport. `IDS.Portable.CAN.dll`,
   `IDS.Portable.LogicalDevices.dll`, `OneControl.Devices.dll` — device model.
 - There is also a `MyRvLinkBle` variant (Bluetooth) and an `IdsCanAccessoryBle`
@@ -115,26 +130,34 @@ Our captured on/off wire frames decode to a 6-byte payload:
 01 80 d6 <device-id> 00 <state>        state: 0x83 = on, 0x80 = off (low bit)
 ```
 
-`0xd6` is the `DeviceTableId` (identifies the loaded device table — stable per
-table, reassigned on reload). `MyRvLinkCommandType` (byte-level command opcodes)
-is a full enum in `MyRvLinkCommand`: `GetDevices=1`, `GetDevicesMetadata=2`,
-`RenameDevice=4`, `ActionSwitch=64`, `ActionMovement=65` (slides/awnings/jacks),
-`ActionDimmable=67`, `ActionRgb=68`, `ActionHvac=69`, `Crli*` (live telemetry
-subscription) `84–90`, `GetFirmwareInformation=96`, etc. — the roadmap for
-supporting dimming and other device classes.
+⚠️ **Reinterpreted (2026-07-20).** This is one IDS-CAN frame, not a
+`DeviceTableId`-addressed message. `01` = data length; `80 d6 <device-id> 00` =
+the 4-byte big-endian CAN-id (`msg-type COMMAND`, our source address, the target
+device's CAN node address, and the opcode = `CommandByte` = `0x00`); `83`/`80` =
+the 1-byte data payload. So `0xd6` is *not* a table id — it is
+`((src & 0x3F) << 2) | (msgType & 3)` with `src = 0x35`. The
+`MyRvLinkCommandType` opcode enum below is the **MyRvLink backend's**; the IdsCan
+backend our coach uses carries `CommandByte` in the CAN-id and the command value
+in the payload (relay `0x83`/`0x80`, RGB `[mode,R,G,B,…]`, etc.). See
+`src/session.rs` / `src/command.rs`.
+
+For reference, the MyRvLink `MyRvLinkCommandType` enum (the *other* backend):
+`GetDevices=1`, `GetDevicesMetadata=2`, `ActionSwitch=64`, `ActionMovement=65`,
+`ActionDimmable=67`, `ActionRgb=68`, `ActionHvac=69`, `GetFirmwareInformation=96`.
 
 ## What's left
 
-The transport, CRC, command frame, and device vocabulary are now fully known.
-Remaining, and best answered from these same decompiled sources:
+Transport, CRC, the CAN/session command model, the command values, address
+claim, and the device vocabulary are now all recovered and (for RGB) validated
+on the coach — see RE-STATUS.md (2026-07-20). The one remaining piece is:
 
-- The device-table record byte layout (the `Can*Index` constants in `MyRvLink`)
-  — to parse the enumeration and build a live id→`FunctionName`→label map.
-- The `ActionDimmable` / `ActionMovement` / `ActionHvac` payloads — to control
-  dimming, slides, awnings, jacks, and climate.
-- How `DeviceTableId` is obtained/refreshed (from `GetDevices`), to make
-  commands robust across table reloads.
+- **Device-table enumeration** (`GetDevices`) to build a live
+  address→`DeviceType`→`FunctionName` map, so commands target the *current* CAN
+  address with the *right* command type (relay vs dimmable vs RGB vs H-bridge)
+  instead of stale/guessed ids. The record layout is known (RE-STATUS "Q3"); the
+  live CAN address of each device comes from watching the bus. This is the gap
+  behind the interior-lights and side-awning failures.
 
-Decompiled C# is under `analysis/` targets; the key files are
-`OneControl.Direct.MyRvLink.dll`, `IDS.Core.IDS_CAN[.Descriptors].dll`, and
-`IDS.Portable.Common.dll` (COBS/CRC).
+Decompiled C# is under `.decompile/src/` (gitignored); the key assemblies are
+`OneControl.Direct.IdsCan.dll`, `IDS.Core.IDS_CAN[.Descriptors].dll`,
+`OneControl.Devices.dll`, and `IDS.Portable.Common.dll` (COBS/CRC).
