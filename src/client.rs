@@ -304,6 +304,57 @@ impl Client {
     }
 }
 
+/// One enumerated device, assembled from its 1 Hz identity broadcasts. The
+/// `address` is its current CAN node address (volatile); the stable identity is
+/// `mac` + `device_type` + `device_instance` (the app's unique key).
+#[derive(Debug, Clone)]
+pub struct DeviceInfo {
+    pub address: u8,
+    pub device_type: Option<u8>,
+    pub function_name: Option<u16>,
+    pub function_instance: u8,
+    pub device_instance: u8,
+    pub product_id: Option<u16>,
+    pub mac: Option<[u8; 6]>,
+    pub circuit_id: Option<u32>,
+    pub status: Option<u8>,
+}
+
+impl DeviceInfo {
+    /// A bare record for an address we couldn't enumerate (unknown type/name).
+    pub fn for_address(address: u8) -> Self {
+        DeviceInfo::new(address)
+    }
+
+    fn new(address: u8) -> Self {
+        DeviceInfo {
+            address,
+            device_type: None,
+            function_name: None,
+            function_instance: 0,
+            device_instance: 0,
+            product_id: None,
+            mac: None,
+            circuit_id: None,
+            status: None,
+        }
+    }
+
+    /// The user-facing name, exactly as the app derives it (or the device-type
+    /// name if the FunctionName is unknown/absent).
+    pub fn name(&self) -> String {
+        match self.function_name {
+            Some(fnr) => crate::descriptors::friendly_name(fnr, self.function_instance),
+            None => crate::descriptors::device_type_name(self.device_type.unwrap_or(0)).to_string(),
+        }
+    }
+
+    /// The device category, from its `DeviceType`.
+    pub fn kind(&self) -> crate::descriptors::Kind {
+        crate::descriptors::kind(self.device_type.unwrap_or(0))
+    }
+}
+
 /// Result of a high-level [`Client::control`] call, for reporting to the user.
 #[derive(Debug, Clone)]
 pub struct ControlOutcome {
@@ -471,6 +522,47 @@ impl Client {
             &session::msg::session_id_only(session),
         );
         self.send_frame(&f)
+    }
+
+    /// Passively enumerate the devices on the bus, exactly as the app does — no
+    /// request is sent. Every powered IDS-CAN node broadcasts its identity at
+    /// 1 Hz using short (11-bit) CAN ids: `NETWORK` (type 0 → status + MAC),
+    /// `CIRCUIT_ID` (type 1), `DEVICE_ID` (type 2 → DeviceType + FunctionName +
+    /// instances + ProductId), `DEVICE_STATUS` (type 3). We accumulate them per
+    /// source address over `dur` (~3 s captures the full 1 Hz set) and keep the
+    /// addresses that produced a `DEVICE_ID` (a fully-identified device). All
+    /// multi-byte fields are big-endian. See `docs/RE-STATUS.md`.
+    pub fn enumerate_devices(&mut self, dur: Duration) -> io::Result<Vec<DeviceInfo>> {
+        let mut map: std::collections::BTreeMap<u8, DeviceInfo> = std::collections::BTreeMap::new();
+        self.read_frames_for(dur, |f| {
+            // Identity broadcasts carry the real device address as the src; skip
+            // the broadcast address (address-claim frames).
+            if f.src == session::ADDRESS_BROADCAST {
+                return;
+            }
+            let e = map.entry(f.src).or_insert_with(|| DeviceInfo::new(f.src));
+            match f.msg_type {
+                0 if f.data.len() >= 8 => {
+                    // NETWORK: [status][protocolVersion][MAC48]
+                    e.status = Some(f.data[0]);
+                    e.mac = Some([f.data[2], f.data[3], f.data[4], f.data[5], f.data[6], f.data[7]]);
+                }
+                1 if f.data.len() >= 4 => {
+                    // CIRCUIT_ID: u32 BE
+                    e.circuit_id = Some(u32::from_be_bytes([f.data[0], f.data[1], f.data[2], f.data[3]]));
+                }
+                2 if f.data.len() >= 7 => {
+                    // DEVICE_ID: [ProductId u16][prodInst][DeviceType][FunctionName u16][devInst<<4|funcInst][caps?]
+                    e.product_id = Some(u16::from_be_bytes([f.data[0], f.data[1]]));
+                    e.device_type = Some(f.data[3]);
+                    e.function_name = Some(u16::from_be_bytes([f.data[4], f.data[5]]));
+                    e.device_instance = f.data[6] >> 4;
+                    e.function_instance = f.data[6] & 0x0F;
+                }
+                _ => {}
+            }
+        })?;
+        Ok(map.into_values().filter(|d| d.device_type.is_some()).collect())
     }
 
     /// Send one device `COMMAND` (opcode + data from [`crate::command`]).

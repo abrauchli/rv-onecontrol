@@ -329,6 +329,26 @@ mod tests {
     }
 
     #[test]
+    fn identity_broadcasts_decode() {
+        // DEVICE_ID (type 2) from device 0xad, seen live: `0006c403003100`.
+        // Pre-COBS payload: [len=7][id 02 ad][data…].
+        let did = [0x07, 0x02, 0xad, 0x00, 0x06, 0xc4, 0x03, 0x00, 0x31, 0x00];
+        let f = parse_frame(&did).unwrap();
+        assert_eq!((f.msg_type, f.src), (2, 0xad));
+        assert_eq!(f.data, vec![0x00, 0x06, 0xc4, 0x03, 0x00, 0x31, 0x00]);
+        // -> ProductId 6, DeviceType 3 (latching relay), FunctionName 0x31=49.
+        assert_eq!(u16::from_be_bytes([f.data[4], f.data[5]]), 49);
+        assert_eq!(crate::descriptors::friendly_name(49, f.data[6] & 0x0F), "Awning Light");
+
+        // NETWORK (type 0) from device 0x27: `000b0000000568d6` — note the id's
+        // high byte is 0x00 (the COBS transport carries it).
+        let net = [0x08, 0x00, 0x27, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x05, 0x68, 0xd6];
+        let f = parse_frame(&net).unwrap();
+        assert_eq!((f.msg_type, f.src), (0, 0x27));
+        assert_eq!(&f.data[2..8], &[0x00, 0x00, 0x00, 0x05, 0x68, 0xd6]); // MAC
+    }
+
+    #[test]
     fn address_claim_is_a_short_network_frame() {
         // NETWORK (msg 0) from broadcast src, data = [addr, ver, mac48].
         let mac = [0x02, 0x00, 0x00, 0x11, 0x22, 0x33];

@@ -30,6 +30,7 @@ pub mod cobs;
 pub mod command;
 pub mod config;
 pub mod crc;
+pub mod descriptors;
 pub mod discover;
 pub mod protocol;
 pub mod session;

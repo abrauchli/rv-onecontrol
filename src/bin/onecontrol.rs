@@ -47,11 +47,12 @@ enum Command {
     },
     /// Set a device: on|off|rainbow|<0-100 brightness>|#RRGGBB color.
     ///
-    /// Works for plain switches (on|off) and RGB lights (all of them):
-    ///   set lights on            set 0xa6 rainbow
-    ///   set 0xa6 off             set 0xa6 75          set 0xa6 '#c882d2'
+    /// Target by the name shown in `onecontrol devices` (or `0xNN`); the type is
+    /// auto-detected so lights dim, RGB colors, switches toggle:
+    ///   set "flood light" on        set "accent light" rainbow
+    ///   set "porch light" 40        set 0xa6 '#c882d2'
     Set {
-        /// Device: lights|light1|light2|pump|heater|0xNN.
+        /// Device: a name from `onecontrol devices` (e.g. "flood light"), or 0xNN.
         device: String,
         /// Action: on|off|rainbow|<0-100>|#RRGGBB (or bare RRGGBB).
         action: String,
@@ -84,6 +85,15 @@ enum Command {
         /// Confirm an unverified `out` (extend) command.
         #[arg(long)]
         yes: bool,
+    },
+    /// Enumerate live devices with the app's own names (no manual naming).
+    ///
+    /// Passive: reads each node's 1 Hz identity broadcasts and shows its current
+    /// address, friendly name, type, and MAC. This is how to find a device's
+    /// real address (e.g. an awning) instead of guessing from an old capture.
+    Devices {
+        #[arg(long, default_value_t = 4)]
+        secs: u64,
     },
     /// Save a persistent label for a device id: `name 0x79 Fuel`.
     Name { id: String, label: String },
@@ -123,6 +133,12 @@ enum Command {
         /// gateway stream the device table). Best paired with --raw.
         #[arg(long)]
         subscribe: bool,
+        /// Show only control traffic (COMMAND/REQUEST frames), hiding the
+        /// continuous status broadcasts. Run this while operating a device from
+        /// the coach's own switch to see its address and exact command bytes —
+        /// e.g. to find an awning that's invisible when idle.
+        #[arg(long)]
+        commands: bool,
     },
 }
 
@@ -184,6 +200,40 @@ impl Cli {
                     Ok(ExitCode::FAILURE)
                 }
             },
+            Command::Devices { secs } => {
+                let addr = self.addr()?;
+                eprintln!("enumerating on {addr} for {secs}s (passive; reading identity broadcasts)…");
+                let mut c = Client::connect(&addr)?;
+                let mut devices = c.enumerate_devices(Duration::from_secs(*secs))?;
+                if devices.is_empty() {
+                    println!("No identified devices. Is this the coach's MyRV_* network, and is the");
+                    println!("OneControl app fully closed? (the gateway serves one client at a time)");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                // Group movers/lights first by sorting on kind, then name.
+                devices.sort_by_key(|a| a.name());
+                println!("addr   {:<30} {:<24} mac", "name", "type");
+                for d in &devices {
+                    println!(
+                        "0x{:02x}  {:<30} {:<24} {}",
+                        d.address,
+                        d.name(),
+                        rv_onecontrol::descriptors::device_type_name(d.device_type.unwrap_or(0)),
+                        mac_str(d.mac),
+                    );
+                }
+                let movers: Vec<_> = devices
+                    .iter()
+                    .filter(|d| d.kind() == rv_onecontrol::descriptors::Kind::Movement)
+                    .collect();
+                if !movers.is_empty() {
+                    eprintln!("\nmovement devices (awning/slide/jack) — target by address:");
+                    for d in &movers {
+                        eprintln!("  0x{:02x}  {}   e.g. `onecontrol awning 0x{:02x} in 3`", d.address, d.name(), d.address);
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
             Command::Name { id, label } => {
                 let Some((id, _)) = config::parse_line(&format!("{id}={label}")) else {
                     eprintln!("bad id '{id}' (expected 0xNN or decimal)");
@@ -261,6 +311,7 @@ impl Cli {
                 secs,
                 raw,
                 subscribe,
+                commands,
             } => {
                 let mut c = self.connect()?;
                 if *subscribe {
@@ -269,6 +320,31 @@ impl Cli {
                 let dur = Duration::from_secs(*secs);
                 if *raw {
                     c.read_raw_for(dur, |b| println!("{}", hex(b)))?;
+                } else if *commands {
+                    // Only control traffic. Operate a device from the coach's
+                    // switch while this runs; its COMMAND frames name its address
+                    // (as the target) and the exact command bytes.
+                    // Control traffic is *targeted*; status broadcasts go to the
+                    // broadcast address (0). Filter on that — it doesn't depend
+                    // on recognizing every message-type byte.
+                    let mut targets: BTreeMap<u8, u32> = BTreeMap::new();
+                    c.read_frames_for(dur, |f| {
+                        if f.target != session::ADDRESS_BROADCAST {
+                            *targets.entry(f.target).or_default() += 1;
+                            println!(
+                                "0x{:02x}->0x{:02x} {:<8} op=0x{:02x} {}",
+                                f.src,
+                                f.target,
+                                msgtype_name(f.msg_type),
+                                f.opcode,
+                                hex(&f.data)
+                            );
+                        }
+                    })?;
+                    eprintln!("\ndevices commanded (COMMAND targets — a moved awning/slide shows here):");
+                    for (t, n) in &targets {
+                        eprintln!("  0x{t:02x}  ({n} commands)");
+                    }
                 } else {
                     // Decode each frame and tally the source addresses seen —
                     // those are the live devices on this coach right now.
@@ -276,7 +352,7 @@ impl Cli {
                     c.read_frames_for(dur, |f| {
                         *sources.entry(f.src).or_default() += 1;
                         println!(
-                            "{:>3}->{:<3} {:<8} op=0x{:02x} {}",
+                            "0x{:02x}->0x{:02x} {:<8} op=0x{:02x} {}",
                             f.src,
                             f.target,
                             msgtype_name(f.msg_type),
@@ -288,8 +364,8 @@ impl Cli {
                     for (src, n) in &sources {
                         eprintln!("  0x{src:02x}  ({n} frames)");
                     }
-                    eprintln!("target one with e.g. `onecontrol set 0x{:02x} on --kind dimmable`",
-                        sources.keys().next().copied().unwrap_or(0));
+                    eprintln!("to find a quiet device (awning/slide), operate it by hand while running");
+                    eprintln!("`onecontrol monitor --commands` — it only shows control traffic.");
                 }
                 Ok(ExitCode::SUCCESS)
             }
@@ -327,15 +403,12 @@ impl Cli {
         Ok(src)
     }
 
-    /// Apply an action to a device (name or `0xNN`). Colorable lights get
-    /// on/off/brightness/color/rainbow; plain switches get on/off. Each command
-    /// opens a RemoteControl session to the device first (the step that was
-    /// missing), then sends the IDS-CAN COMMAND frame.
+    /// Apply an action to a device given by **name** (as shown by `devices`, e.g.
+    /// "flood light") or `0xNN`. The device's real type is enumerated and the
+    /// right command is chosen automatically (RGB → color, Dimmable → level,
+    /// Switch → relay); `--kind` forces it. Opens a RemoteControl session, sends
+    /// the COMMAND, then closes.
     fn apply(&self, device: &str, action: &Action, kind: Option<&str>) -> io::Result<ExitCode> {
-        let Some(devices) = device_by_name(device) else {
-            eprintln!("unknown device '{device}' (try: lights, pump, heater, or 0xNN)");
-            return Ok(ExitCode::FAILURE);
-        };
         if let Some(k) = kind {
             if command_for_kind(k, action, [0, 0, 0]).is_none() {
                 eprintln!("bad --kind '{k}' (expected relay|relay2|dimmable|rgb)");
@@ -344,48 +417,60 @@ impl Cli {
         }
         let mut c = self.connect()?;
 
-        // For RGB on/brightness we re-assert the current hue, so learn colors
-        // first when the action needs them.
-        let colors = if action.needs_color() && kind.is_none() {
-            c.observe(Duration::from_millis(1500))?.1
+        // Fast path: explicit address + explicit --kind needs no enumeration.
+        let (dev, colors) = if let (Some(addr), Some(_)) = (parse_u8(device), kind) {
+            (rv_onecontrol::client::DeviceInfo::for_address(addr), std::collections::BTreeMap::new())
         } else {
-            std::collections::BTreeMap::new()
+            eprintln!("resolving '{device}' (enumerating ~3s)…");
+            let devices = c.enumerate_devices(Duration::from_secs(3))?;
+            let Some(dev) = resolve_one(device, &devices) else {
+                return Ok(ExitCode::FAILURE);
+            };
+            eprintln!(
+                "dev:   0x{:02x}  {}  ({})",
+                dev.address,
+                dev.name(),
+                rv_onecontrol::descriptors::device_type_name(dev.device_type.unwrap_or(0))
+            );
+            // For RGB on/brightness, learn the current hue to preserve it.
+            let colors = if action.needs_color()
+                && kind.is_none()
+                && dev.kind() == rv_onecontrol::descriptors::Kind::RgbLight
+            {
+                c.observe(Duration::from_millis(1200))?.1
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            (dev, colors)
+        };
+
+        let rgb_cur = colors.get(&dev.address).copied().filter(nonzero).unwrap_or(WHITE);
+        let (cmd, label) = if let Some(k) = kind {
+            (
+                command_for_kind(k, action, rgb_cur).unwrap(),
+                format!("0x{:02x} -> {k} {action:?}", dev.address),
+            )
+        } else {
+            match command_for_device(&dev, action, rgb_cur) {
+                Some(cl) => cl,
+                None => {
+                    eprintln!(
+                        "'{}' ({}) doesn't support {action:?} — for a mover use `awning`.",
+                        dev.name(),
+                        rv_onecontrol::descriptors::device_type_name(dev.device_type.unwrap_or(0))
+                    );
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
         };
 
         let src = self.resolve_src(&mut c)?;
-        let reg = Registry::default();
-        for d in devices {
-            // An explicit --kind overrides auto-detection (for RE / probing).
-            let forced = kind.and_then(|k| {
-                let rgb = colors.get(&d.id).copied().filter(nonzero).unwrap_or(WHITE);
-                command_for_kind(k, action, rgb).map(|cmd| (cmd, format!("0x{:02x} -> {k} {action:?}", d.id)))
-            });
-            let is_rgb = colors.contains_key(&d.id) || reg.is_light(d.id);
-            let (cmd, label) = if let Some(fc) = forced { fc } else { match action {
-                Action::On if is_rgb => {
-                    let rgb = colors.get(&d.id).copied().filter(nonzero).unwrap_or(WHITE);
-                    (command::rgb_solid(rgb), format!("0x{:02x} -> ON #{}", d.id, hexcolor(rgb)))
-                }
-                Action::Off if is_rgb => (command::rgb_off(), format!("0x{:02x} -> OFF", d.id)),
-                Action::On => (command::relay_type1(true), format!("{} -> ON", d.name)),
-                Action::Off => (command::relay_type1(false), format!("{} -> OFF", d.name)),
-                Action::Rainbow => (command::rgb_rainbow(750), format!("0x{:02x} -> rainbow", d.id)),
-                Action::Color(rgb) => {
-                    (command::rgb_solid(*rgb), format!("0x{:02x} -> #{}", d.id, hexcolor(*rgb)))
-                }
-                Action::Brightness(pct) => {
-                    let base = colors.get(&d.id).copied().and_then(full_hue).unwrap_or(WHITE);
-                    let rgb = scale(base, *pct);
-                    (command::rgb_solid(rgb), format!("0x{:02x} -> {pct}% #{}", d.id, hexcolor(rgb)))
-                }
-            }};
-            println!("{label}");
-            let sess = rv_onecontrol::session::REMOTE_CONTROL;
-            let opened = c.open_session(src, d.id, sess)?;
-            c.send_command(src, d.id, &cmd)?;
-            report_command(&mut c, d.id, opened)?;
-            c.close_session(src, d.id, sess).ok();
-        }
+        println!("{label}");
+        let sess = rv_onecontrol::session::REMOTE_CONTROL;
+        let opened = c.open_session(src, dev.address, sess)?;
+        c.send_command(src, dev.address, &cmd)?;
+        report_command(&mut c, dev.address, opened)?;
+        c.close_session(src, dev.address, sess).ok();
         Ok(ExitCode::SUCCESS)
     }
 
@@ -399,16 +484,6 @@ impl Cli {
         code_override: Option<&str>,
         yes: bool,
     ) -> io::Result<ExitCode> {
-        // Resolve the device: 0xNN, or the reference coach's two patio awnings.
-        let Some(dev) = (match device.to_ascii_lowercase().as_str() {
-            "awning" | "patio" => Some(0xf4),
-            "side" | "awning2" | "side-awning" => Some(0xe9),
-            other => parse_u8(other),
-        }) else {
-            eprintln!("bad awning device '{device}' (try: awning, side, or 0xNN)");
-            return Ok(ExitCode::FAILURE);
-        };
-
         // Movement code: explicit override, else the direction default.
         let (code, verified) = match code_override {
             Some(s) => match parse_u8(s) {
@@ -439,6 +514,29 @@ impl Cli {
         };
 
         let mut c = self.connect()?;
+
+        // Resolve the mover by name (as shown by `devices`) or 0xNN.
+        let dev = if let Some(addr) = parse_u8(device) {
+            addr
+        } else {
+            eprintln!("resolving '{device}' (enumerating ~3s)…");
+            let devices = c.enumerate_devices(Duration::from_secs(3))?;
+            let Some(d) = resolve_one(device, &devices) else {
+                return Ok(ExitCode::FAILURE);
+            };
+            if d.device_type.is_some() && d.kind() != rv_onecontrol::descriptors::Kind::Movement {
+                eprintln!(
+                    "warn:  0x{:02x} '{}' is a {}, not a movement device — proceeding anyway.",
+                    d.address,
+                    d.name(),
+                    rv_onecontrol::descriptors::device_type_name(d.device_type.unwrap_or(0))
+                );
+            } else {
+                eprintln!("dev:   0x{:02x}  {}", d.address, d.name());
+            }
+            d.address
+        };
+
         let src = self.resolve_src(&mut c)?;
 
         // Ctrl-C flips the flag; run_movement_session sees it and stops cleanly.
@@ -709,6 +807,89 @@ fn app_mac() -> [u8; 6] {
     [0x02, 0x00, 0x4f, 0x43, 0x31, 0x01]
 }
 
+/// Resolve a device query — `0xNN`/decimal address, or a name as shown by
+/// `devices` (exact match preferred, else unique case-insensitive substring) —
+/// against an enumerated device list. Prints a helpful message and returns
+/// `None` on no-match or ambiguity.
+fn resolve_one(
+    query: &str,
+    devices: &[rv_onecontrol::client::DeviceInfo],
+) -> Option<rv_onecontrol::client::DeviceInfo> {
+    if let Some(addr) = parse_u8(query) {
+        return Some(
+            devices
+                .iter()
+                .find(|d| d.address == addr)
+                .cloned()
+                .unwrap_or_else(|| rv_onecontrol::client::DeviceInfo::for_address(addr)),
+        );
+    }
+    let q = query.to_ascii_lowercase();
+    let exact: Vec<_> = devices.iter().filter(|d| d.name().to_ascii_lowercase() == q).collect();
+    let matches: Vec<_> = if !exact.is_empty() {
+        exact
+    } else {
+        devices.iter().filter(|d| d.name().to_ascii_lowercase().contains(&q)).collect()
+    };
+    match matches.len() {
+        0 => {
+            eprintln!("no device matches '{query}'. Run `onecontrol devices` to list them.");
+            None
+        }
+        1 => Some(matches[0].clone()),
+        _ => {
+            eprintln!("'{query}' is ambiguous — matches:");
+            for d in &matches {
+                eprintln!("  0x{:02x}  {}", d.address, d.name());
+            }
+            eprintln!("use the address (0xNN) or a more specific name.");
+            None
+        }
+    }
+}
+
+/// Auto-pick the command for a device from its enumerated `Kind`. Returns the
+/// command and a human label, or `None` if the action doesn't fit the device.
+fn command_for_device(
+    d: &rv_onecontrol::client::DeviceInfo,
+    action: &Action,
+    rgb: [u8; 3],
+) -> Option<(command::Command, String)> {
+    use rv_onecontrol::descriptors::Kind;
+    let lbl = |s: String| format!("0x{:02x} {} -> {s}", d.address, d.name());
+    Some(match (d.kind(), action) {
+        (Kind::RgbLight, Action::On) => {
+            let c = if nonzero(&rgb) { rgb } else { WHITE };
+            (command::rgb_solid(c), lbl(format!("ON #{}", hexcolor(c))))
+        }
+        (Kind::RgbLight, Action::Off) => (command::rgb_off(), lbl("OFF".into())),
+        (Kind::RgbLight, Action::Rainbow) => (command::rgb_rainbow(750), lbl("rainbow".into())),
+        (Kind::RgbLight, Action::Color(c)) => (command::rgb_solid(*c), lbl(format!("#{}", hexcolor(*c)))),
+        (Kind::RgbLight, Action::Brightness(p)) => {
+            let s = scale(full_hue(rgb).unwrap_or(WHITE), *p);
+            (command::rgb_solid(s), lbl(format!("{p}% #{}", hexcolor(s))))
+        }
+        (Kind::DimmableLight, Action::On) => (command::dimmable(255), lbl("ON".into())),
+        (Kind::DimmableLight, Action::Off) => (command::dimmable(0), lbl("OFF".into())),
+        (Kind::DimmableLight, Action::Brightness(p)) => {
+            let level = ((*p as u16 * 255 + 50) / 100) as u8;
+            (command::dimmable(level), lbl(format!("{p}%")))
+        }
+        (Kind::DimmableLight, _) => return None,
+        (Kind::Switch, Action::On) => (command::relay_type1(true), lbl("ON".into())),
+        (Kind::Switch, Action::Off) => (command::relay_type1(false), lbl("OFF".into())),
+        (Kind::Switch, Action::Brightness(p)) => {
+            (command::relay_type1(*p > 0), lbl(if *p > 0 { "ON" } else { "OFF" }.into()))
+        }
+        (Kind::Switch, _) => return None,
+        (Kind::Movement, _) => return None, // use the `awning` command
+        // Unknown/other type: best-effort on/off as a relay; reject color/level.
+        (_, Action::On) => (command::relay_type1(true), lbl("ON (assumed switch)".into())),
+        (_, Action::Off) => (command::relay_type1(false), lbl("OFF (assumed switch)".into())),
+        (_, _) => return None,
+    })
+}
+
 /// Build a command from an explicit `--kind` (bypassing auto-detection), so a
 /// device's real type can be probed. `rgb` is the color to use for `on`/color.
 fn command_for_kind(kind: &str, action: &Action, rgb: [u8; 3]) -> Option<command::Command> {
@@ -780,6 +961,13 @@ fn parse_rgb(s: &str) -> Option<[u8; 3]> {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn mac_str(mac: Option<[u8; 6]>) -> String {
+    match mac {
+        Some(m) => m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"),
+        None => "—".to_string(),
+    }
 }
 
 fn msgtype_name(t: u8) -> &'static str {
