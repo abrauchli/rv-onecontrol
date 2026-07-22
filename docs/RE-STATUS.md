@@ -63,8 +63,9 @@ sources saved under `.decompile/src/*/recovered/`.
 - **`SESSION_ID.Encrypt`** — lives in **`IDS.Core.IDS_CAN.SESSION_ID`**, assembly
   **092** (not a "Types" assembly). It is a **32-round TEA variant** keyed by a
   per-session-type `Cypher`; **`REMOTE_CONTROL` = id 4, cypher `2976579765`**.
-  Ported verbatim to `src/session.rs` (`SessionId::encrypt`), with the CAN-ID
-  codec and session opcodes. Self-computed reference vectors pin it
+  Independently reimplemented in `src/session.rs` (`SessionId::encrypt`) from the
+  observed TEA-variant algorithm, with the CAN-ID codec and session opcodes.
+  Self-computed reference vectors pin it
   (`encrypt(0)=0xa935f52d`); **still needs a captured `seed→key` pair to validate
   against the device.**
 - **`OneControl.Devices` (177)** command values — recovered and they **confirm

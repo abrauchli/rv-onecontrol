@@ -244,11 +244,14 @@ Ids above are from one specific coach and **will likely differ from yours**. To
 map your own:
 
 1. Join your `MyRV_*` WiFi.
-2. Run `onecontrol monitor --secs 60` and, while it runs, toggle things in the
-   OneControl app.
-3. Look for decoded payloads `01 80 <tableId> <device-id> 00 <state>` where
-   `<state>` is `83`(on)/`80`(off). Feed the ids back in via `onecontrol on 0xNN`.
-   If your `<tableId>` isn't `0xd6`, set `protocol::DEFAULT_DEVICE_TABLE_ID`.
+2. Run `onecontrol devices` — every powered node broadcasts its identity at 1 Hz,
+   so this passively enumerates the bus with the app's own names and types (no
+   toggling needed). Target anything it lists by name or `0xNN` address.
+3. To watch commands as you drive them from the app, run `onecontrol monitor
+   --secs 60` and toggle things; it tallies the live source addresses (the real
+   device ids) and decodes each command frame. The gateway assigns the CAN source
+   address per session — the tool discovers it automatically, so there's no
+   table-id to set by hand.
 
 The `analysis/` directory has the pure-Python scripts used to do exactly this
 against a decrypted capture (`cobs_decode.py` is the transport decoder).

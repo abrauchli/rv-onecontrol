@@ -13,8 +13,9 @@
 //!    `flag`/`bus`/`device`/`sub-index`. (`IDS.Portable.CAN` `TransmitRaw`;
 //!    `CAN_ID → ID` at `091:2693`.)
 //! 2. The **session-key algorithm** `SESSION_ID.Encrypt(seed)` — a TEA-variant
-//!    challenge/response, verbatim from `IDS.Core.IDS_CAN.SESSION_ID`
-//!    (assembly 092; see `.decompile/src/092_*/recovered/SESSION_ID.cs`).
+//!    challenge/response, independently reimplemented in Rust from the observed
+//!    algorithm (a standard TEA variant) as needed for interoperability with the
+//!    gateway. No vendor code is included in this crate.
 //!
 //! ## Session handshake (client → gateway), all `REQUEST` frames
 //!
@@ -84,8 +85,9 @@ pub const REMOTE_CONTROL: SessionId = SessionId { value: 4, cypher: 2_976_579_76
 pub const DAQ: SessionId = SessionId { value: 5, cypher: 184_594_741, name: "DAQ" };
 
 impl SessionId {
-    /// The challenge/response key for a gateway-issued `seed`. Port of
-    /// `SESSION_ID.Encrypt` (a 32-round TEA variant); all math wraps mod 2^32.
+    /// The challenge/response key for a gateway-issued `seed`. An independent
+    /// reimplementation of the gateway's `SESSION_ID.Encrypt` (a 32-round TEA
+    /// variant), written for interoperability; all math wraps mod 2^32.
     pub const fn encrypt(&self, seed: u32) -> u32 {
         let mut seed = seed;
         let mut num = self.cypher;

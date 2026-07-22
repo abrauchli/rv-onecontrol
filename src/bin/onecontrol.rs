@@ -15,7 +15,7 @@ use rv_onecontrol::{command, config, discover, discover::PORT, session};
 #[derive(Parser)]
 #[command(name = "onecontrol", version, about)]
 struct Cli {
-    /// Gateway address (host[:port]). Omit to auto-discover on the network.
+    /// Gateway address (`host[:port]`). Omit to auto-discover on the network.
     #[arg(long, global = true)]
     addr: Option<String>,
 
