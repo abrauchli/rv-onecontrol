@@ -1,0 +1,116 @@
+# Technical overview
+
+The developer- and reverse-engineering-facing companion to the
+[README](../README.md): how `rv-onecontrol` talks to the gateway, what's
+implemented, and how much of it is confirmed. The full, dated protocol write-ups
+live alongside this file:
+
+- [`PROTOCOL.md`](PROTOCOL.md) — capture-derived reference spec.
+- [`APP-INTERNALS.md`](APP-INTERNALS.md) — what static analysis of the official
+  app revealed (IDS-CAN / MyRvLink, the device model).
+- [`RE-STATUS.md`](RE-STATUS.md) — the living handoff: what's confirmed, what's
+  open, and next steps. **Start here** when picking the work back up.
+
+## Transport
+
+OneControl / MyRV coaches expose a WiFi access point named `MyRV_<serial>`. The
+app joins it and opens a **single long-lived TCP connection to the gateway on
+port 6969** (the reference coach's gateway was at `192.168.1.1`). Commands and
+telemetry both ride that one socket — there is **no cloud and no Bluetooth** on
+this path; it's all local.
+
+On the wire the stream is a sequence of `0x00`-delimited frames using a custom
+**COBS** variant with a **CRC-8** trailer (seed `0x55`). This crate implements
+that transport in the [`cobs`] and [`crc`] modules; it decodes the reference
+capture's **901 payloads at 100% CRC-valid** and re-encodes them byte-for-byte
+(pinned in `tests/protocol.rs`).
+
+## Protocol model (IdsCan)
+
+The supported gateway generation speaks **IDS-CAN bridged over TCP**. Each
+message is a single 29-bit CAN frame — `[len][4-byte big-endian CAN-id][data]` —
+whose CAN-id packs the message type, our claimed source address, the target
+device's address, and an opcode ([`session`] has the codec).
+
+Commanding a device requires opening a short **RemoteControl session** to it
+first (a seed→key challenge/response handshake); a command sent without an open
+session is silently dropped. The session layer, CAN-id codec, and per-device
+command values live in [`session`], [`command`], and [`client`].
+
+Devices identify themselves **passively**: every powered node broadcasts its
+identity — address, device type, the app's own friendly name, and MAC — at ~1 Hz.
+That is what `onecontrol devices` reads (the [`descriptors`] tables +
+`Client::enumerate_devices`), so targeting works by the app's names with no
+manual mapping. Addresses can be reassigned between sessions, which is why
+targeting by name/MAC is more robust than a fixed id.
+
+## What's implemented
+
+| Capability | Notes |
+|---|---|
+| Relay switches (on/off) | water pump, water heater, step lights, etc. |
+| Dimmable lights | on/off and brightness |
+| RGB lights | solid color, rainbow; `on` restores color, `off` blacks out |
+| H-bridge movement | awnings/slides/jacks, held with the dead-man protocol |
+| Generator | on/off; quiet-hours and auto-start config (PID writes) |
+| Network clock | `set-time` broadcasts a TIME message as clock authority |
+| Status / telemetry | tank %, battery volts, switch states |
+
+Not yet wired as commands: levelers and HVAC/thermostat (they enumerate fine).
+
+## Confidence & caveats
+
+| Piece | Confidence | Basis |
+|---|---|---|
+| Transport (TCP 6969, COBS + CRC-8 seed `0x55`) | High | Decompiled; decodes 901/901 capture payloads, re-encodes byte-for-byte |
+| IdsCan CAN-frame model + RemoteControl session handshake | High | Decompiled and validated live on the coach |
+| Session key (TEA-variant `encrypt`) | High | Session opens against the real device |
+| Relay / RGB / dimmable / H-bridge command values | High | Decompiled and live-confirmed (RGB, awning in **and** out, step light) |
+| Generator on/off, quiet-hours | High | Live-confirmed (also validates the PID-write / Diagnostic-session path) |
+| Generator auto-start, `set-time` | Medium | Same code paths as confirmed features; not separately exercised |
+| Status/telemetry decoding (tank %, battery V) | Medium | Capture-derived, test-validated, light live testing |
+| Your coach's device addresses/types | Medium | Enumerated live; addresses can reassign between sessions |
+| Levelers / HVAC | Not wired | Enumerate, but no command support yet |
+
+**Safety:** this actuates real RV hardware (pumps, heaters, and — on other
+addresses — slides, jacks, awnings). Test with a harmless load (a light) first,
+and never actuate motorized gear you can't watch.
+
+## Use as a library
+
+The crate is usable directly; see the API docs on
+[docs.rs](https://docs.rs/rv-onecontrol).
+
+```rust
+use rv_onecontrol::{client::Client, protocol::{WATER_PUMP, LIGHT_CH1}};
+
+let mut c = Client::connect("192.168.1.1:6969")?;
+c.set_state(WATER_PUMP, true)?;    // pump on
+c.set_state(LIGHT_CH1, false)?;    // one light channel off
+# Ok::<(), std::io::Error>(())
+```
+
+## Adding support for more devices — or the MyRvLink generation
+
+To map or command devices the built-ins don't cover:
+
+1. Join your `MyRV_*` WiFi and run `onecontrol devices` — this enumerates the bus
+   with the app's own names and types, no toggling needed.
+2. To watch the app drive a device, run `onecontrol monitor --secs 60` and toggle
+   it in the OneControl app; the tool tallies the live source addresses and
+   decodes each command frame.
+
+The `analysis/` directory has the stdlib-only Python scripts used to do this
+against a decrypted capture (`cobs_decode.py` is the transport decoder).
+
+**MyRvLink (newer gateways):** the app's other backend uses a different command
+grammar, addressing, and framing; this crate detects it (`onecontrol probe`) but
+does not command it. Supporting it needs a decrypted IdsCan→MyRvLink capture to
+validate against — the decompiled reference tables are already in `RE-STATUS.md`.
+
+[`cobs`]: https://docs.rs/rv-onecontrol/latest/rv_onecontrol/cobs/
+[`crc`]: https://docs.rs/rv-onecontrol/latest/rv_onecontrol/crc/
+[`session`]: https://docs.rs/rv-onecontrol/latest/rv_onecontrol/session/
+[`command`]: https://docs.rs/rv-onecontrol/latest/rv_onecontrol/command/
+[`client`]: https://docs.rs/rv-onecontrol/latest/rv_onecontrol/client/
+[`descriptors`]: https://docs.rs/rv-onecontrol/latest/rv_onecontrol/descriptors/
