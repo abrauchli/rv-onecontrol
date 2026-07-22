@@ -1,4 +1,4 @@
-//! CRC-8 used by the MyRvLink COBS transport frame trailer.
+//! CRC-8 used by the gateway's COBS transport frame trailer.
 //!
 //! This is the exact `Crc8` from the official app's `IDS.Portable.Common`
 //! assembly: a 256-entry table, seeded with `0x55`, updated as
@@ -26,7 +26,7 @@ const TABLE: [u8; 256] = [
     0x74, 0x2a, 0xc8, 0x96, 0x15, 0x4b, 0xa9, 0xf7, 0xb6, 0xe8, 0x0a, 0x54, 0xd7, 0x89, 0x6b, 0x35,
 ];
 
-/// Compute the MyRvLink CRC-8 over `buf` (the payload, without the CRC byte).
+/// Compute the transport CRC-8 over `buf` (the payload, without the CRC byte).
 pub fn crc8(buf: &[u8]) -> u8 {
     let mut crc = INIT;
     for &b in buf {

@@ -1,9 +1,9 @@
-//! MyRvLink transport framing: a custom COBS variant with a CRC-8 trailer.
+//! OneControl gateway transport framing: a custom COBS variant with a CRC-8 trailer.
 //!
 //! Ported directly from the official app's `IDS.Portable.Common.COBS`
 //! (`CobsEncoder`/`CobsDecoder`, constructed as `numDataBits = 6`, `useCrc =
 //! true`, frame byte `0x00`). Both the Wi-Fi (this crate) and BLE transports
-//! wrap MyRvLink payloads in this `CobsStream`.
+//! wrap IDS-CAN payloads in this `CobsStream`.
 //!
 //! It is *not* standard COBS. Each code byte packs two counts using
 //! `numDataBits = 6`:

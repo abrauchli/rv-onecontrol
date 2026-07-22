@@ -1,4 +1,4 @@
-//! Blocking TCP client for the OneControl / MyRvLink gateway.
+//! Blocking TCP client for the OneControl gateway.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -39,7 +39,7 @@ impl Client {
         self.stream.flush()
     }
 
-    /// Send a raw MyRvLink payload (without CRC/framing — this adds both).
+    /// Send a raw IDS-CAN payload (without CRC/framing — this adds both).
     pub fn send_payload(&mut self, payload: &[u8]) -> io::Result<()> {
         self.send_wire(&cobs::encode(payload))
     }
@@ -262,7 +262,7 @@ impl Client {
     }
 
     /// Read for `dur`, invoking `on_payload` for every complete, CRC-valid
-    /// MyRvLink payload received. Useful for `monitor` and for discovering
+    /// IDS-CAN payload received. Useful for `monitor` and for discovering
     /// device ids / the device table id.
     pub fn read_payloads_for<F: FnMut(&[u8])>(
         &mut self,

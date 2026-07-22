@@ -1,4 +1,4 @@
-//! MyRvLink application-layer messages (device commands).
+//! IDS-CAN application-layer messages (device commands).
 //!
 //! The device on/off command, decoded from the capture and cross-checked
 //! against the decompiled app, is a 6-byte payload that the COBS transport

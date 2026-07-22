@@ -10,7 +10,7 @@ use rv_onecontrol::protocol::{self, device_by_name};
 use rv_onecontrol::status::{self, Registry, Sample};
 use rv_onecontrol::{command, config, discover, discover::PORT, session};
 
-/// Control and read a Lippert OneControl / MyRvLink gateway over its local
+/// Control and read a Lippert OneControl gateway over its local
 /// WiFi (TCP 6969). Join the coach's `MyRV_*` network first.
 #[derive(Parser)]
 #[command(name = "onecontrol", version, about)]
@@ -130,7 +130,7 @@ enum Command {
     },
     /// Print the frame(s) that would be sent, without connecting.
     Dump { name: String, state: OnOff },
-    /// COBS-frame and send a raw MyRvLink payload given as hex.
+    /// COBS-frame and send a raw IDS-CAN payload given as hex.
     Raw { hex: String },
     /// Detect which protocol generation the gateway speaks.
     ///

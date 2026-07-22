@@ -38,7 +38,7 @@ pub enum Sample {
     Rgb([u8; 3]),
 }
 
-/// Parse a decoded MyRvLink payload into `(device_id, sample)`, if recognized.
+/// Parse a decoded IDS-CAN payload into `(device_id, sample)`, if recognized.
 pub fn parse(payload: &[u8]) -> Option<(u8, Sample)> {
     if payload.len() == 4 && payload[0] == 0x01 && payload[1] == 0x03 {
         return Some((payload[2], Sample::Byte(payload[3])));
