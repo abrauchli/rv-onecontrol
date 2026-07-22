@@ -100,6 +100,15 @@ enum Command {
         #[command(subcommand)]
         action: GeneratorAction,
     },
+    /// Set the coach's network clock (needed for generator quiet hours).
+    ///
+    /// Broadcasts a TIME message as the clock authority — all devices sync to it.
+    /// With no argument, uses this computer's current local time; pass `HH:MM` to
+    /// set today at that local time. Prints the coach's current clock first.
+    SetTime {
+        /// Local time to set as `HH:MM` (24-hour); default: this system's time.
+        at: Option<String>,
+    },
     /// Save a persistent label for a device id: `name 0x79 Fuel`.
     Name { id: String, label: String },
     /// Find the OneControl gateway on the current network.
@@ -271,6 +280,7 @@ impl Cli {
                 Ok(ExitCode::SUCCESS)
             }
             Command::Generator { action } => self.generator(action),
+            Command::SetTime { at } => self.set_time(at.as_deref()),
             Command::Name { id, label } => {
                 let Some((id, _)) = config::parse_line(&format!("{id}={label}")) else {
                     eprintln!("bad id '{id}' (expected 0xNN or decimal)");
@@ -711,6 +721,27 @@ impl Cli {
         Ok(ExitCode::SUCCESS)
     }
 
+    /// Set the coach network clock by broadcasting a TIME message.
+    fn set_time(&self, at: Option<&str>) -> io::Result<ExitCode> {
+        let (epoch, human) = match compute_epoch_2000(at) {
+            Some(v) => v,
+            None => {
+                eprintln!("bad time (expected HH:MM, 24-hour), or `date` unavailable");
+                return Ok(ExitCode::FAILURE);
+            }
+        };
+        let mut c = self.connect()?;
+        eprintln!("reading the coach clock (~3s)…");
+        match c.read_network_time(Duration::from_secs(3))? {
+            Some((e, tz)) => eprintln!("coach clock now: {} (tz byte 0x{tz:02x})", fmt_epoch_2000(e)),
+            None => eprintln!("coach clock: no TIME broadcast seen (no clock authority active)."),
+        }
+        let src = self.resolve_src(&mut c)?;
+        c.broadcast_time(src, epoch, 0)?;
+        println!("set coach clock -> {human}");
+        Ok(ExitCode::SUCCESS)
+    }
+
     fn snapshot(&self, secs: u64, names: &[String], list: bool) -> io::Result<ExitCode> {
         let mut reg = Registry::default();
         for (id, label) in config::load_names() {
@@ -1078,6 +1109,55 @@ fn report_command(c: &mut Client, target: u8, session_opened: bool) -> io::Resul
         eprintln!("       (the gateway serves one client at a time).");
     }
     Ok(())
+}
+
+/// Seconds between the Unix epoch (1970) and the IDS-CAN epoch base (2000).
+const UNIX_2000: i64 = 946_684_800;
+
+fn sh(cmd: &str) -> Option<String> {
+    let out = std::process::Command::new("sh").arg("-c").arg(cmd).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Parse a `date +%z` offset (`±HHMM`) into seconds east of UTC.
+fn parse_tz_offset(z: &str) -> Option<i64> {
+    let z = z.trim();
+    let sign: i64 = match z.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let d = z.get(1..5)?;
+    let h: i64 = d.get(0..2)?.parse().ok()?;
+    let m: i64 = d.get(2..4)?.parse().ok()?;
+    Some(sign * (h * 3600 + m * 60))
+}
+
+/// Compute the IDS-CAN epoch (seconds since 2000, encoded so the coach's local
+/// wall clock matches ours with timezone byte 0) and a human string. `at` is an
+/// optional `HH:MM` (today, local); default is now. Uses the system `date`.
+fn compute_epoch_2000(at: Option<&str>) -> Option<(u32, String)> {
+    let spec = match at {
+        Some(s) => {
+            let m = parse_hhmm(s)?; // validate, then rebuild (no shell injection)
+            format!("{:02}:{:02}", m / 60, m % 60)
+        }
+        None => "now".to_string(),
+    };
+    let target_unix: i64 = sh(&format!("date -d '{spec}' +%s"))?.parse().ok()?;
+    let offset = parse_tz_offset(&sh("date +%z")?)?;
+    let epoch = (target_unix + offset - UNIX_2000).max(0) as u32;
+    let human = sh(&format!("date -d '{spec}' +'%a %Y-%m-%d %H:%M %Z'"))?;
+    Some((epoch, human))
+}
+
+/// Render an IDS-CAN epoch (secs since 2000, local-wall encoding) as a string.
+fn fmt_epoch_2000(epoch: u32) -> String {
+    let unix = epoch as i64 + UNIX_2000;
+    sh(&format!("date -u -d '@{unix}' +'%a %Y-%m-%d %H:%M'"))
+        .unwrap_or_else(|| format!("epoch2000={epoch}"))
 }
 
 /// Parse `HH:MM` (24-hour) into minutes-since-midnight (0..1439).

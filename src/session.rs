@@ -38,6 +38,8 @@
 
 /// IDS-CAN message types (`091:2527`). Point-to-point types have bit 7 set.
 pub const MSG_NETWORK: u8 = 0;
+/// Network TIME broadcast (a device acting as clock authority, `091:2525`).
+pub const MSG_TIME: u8 = 7;
 pub const MSG_REQUEST: u8 = 128;
 pub const MSG_RESPONSE: u8 = 129;
 pub const MSG_COMMAND: u8 = 130;
@@ -264,6 +266,28 @@ pub mod msg {
         let mut d = pid.to_be_bytes().to_vec();
         d.extend_from_slice(&value.to_be_bytes()[2..8]); // low 48 bits, big-endian
         d
+    }
+
+    /// A network `TIME` broadcast payload (8 bytes): `[epoch u32 BE]
+    /// [timeSinceClockSet u16 BE][timeZone u8][0]` (`TIME_MESSAGE_PAYLOAD`,
+    /// 091:9952). `epoch` = seconds since 2000-01-01. `time_since_clock_set` = 0
+    /// means "just set" (most authoritative); the top 2 bits are a unit scale.
+    pub fn time_message(epoch: u32, time_since_clock_set: u16, time_zone: u8) -> Vec<u8> {
+        let mut d = epoch.to_be_bytes().to_vec();
+        d.extend_from_slice(&time_since_clock_set.to_be_bytes());
+        d.push(time_zone);
+        d.push(0);
+        d
+    }
+
+    /// Decode a `TIME` broadcast → `(epoch since 2000, timeZone byte)`.
+    pub fn parse_time_message(f: &RxFrame) -> Option<(u32, u8)> {
+        if f.msg_type == MSG_TIME && f.data.len() >= 7 {
+            let epoch = u32::from_be_bytes([f.data[0], f.data[1], f.data[2], f.data[3]]);
+            Some((epoch, f.data[6]))
+        } else {
+            None
+        }
     }
 
     /// Read back the value from a `PID_READ_WRITE` response (`RESPONSE`, opcode

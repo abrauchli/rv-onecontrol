@@ -590,6 +590,38 @@ impl Client {
         Ok(())
     }
 
+    /// Passively read the coach's current network time, if some device is
+    /// broadcasting it (`MESSAGE_TYPE 7`). Returns `(epoch since 2000, tz byte)`.
+    pub fn read_network_time(&mut self, dur: Duration) -> io::Result<Option<(u32, u8)>> {
+        let mut found = None;
+        self.read_frames_for(dur, |f| {
+            if found.is_none() {
+                found = session::msg::parse_time_message(f);
+            }
+        })?;
+        Ok(found)
+    }
+
+    /// Broadcast a network `TIME` message from `src` as the clock authority —
+    /// how the app sets time for the whole bus (generator quiet hours included).
+    /// `epoch` is seconds since 2000-01-01; sent a few times for reliability.
+    pub fn broadcast_time(&mut self, src: u8, epoch: u32, tz: u8) -> io::Result<()> {
+        let frame = session::build_frame(
+            session::MSG_TIME,
+            src,
+            session::ADDRESS_BROADCAST,
+            0,
+            &session::msg::time_message(epoch, 0, tz),
+        );
+        for i in 0..3 {
+            self.send_frame(&frame)?;
+            if i < 2 {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+        Ok(())
+    }
+
     /// Write one PID to `target` (must already have an open Diagnostic session):
     /// send a `PID_READ_WRITE` REQUEST and confirm via the echoed read-back
     /// (`readback == value`). Retransmits a few times (the app retries at 250 ms,

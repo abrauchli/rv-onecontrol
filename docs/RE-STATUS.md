@@ -178,6 +178,17 @@ Two new capabilities, both decoded from the app:
   / `--disable`. Note quiet hours suppresses **auto-start**; it doesn't stop a
   running generator. **Neither is hardware-tested yet** (esp. whether the coach
   grants us a Diagnostic session for the PID writes).
+- **Set clock (`set-time`)** — quiet hours needs the coach to know the time. Time
+  is a **network broadcast**, not a per-device write: a device becomes the clock
+  authority and broadcasts `MESSAGE_TYPE 7` (`TIME_MESSAGE_PAYLOAD`, 091:9952) —
+  8 bytes `[epoch u32 BE][timeSinceClockSet u16 BE][timeZone u8][0]`, epoch in
+  **seconds since 2000-01-01** (not Unix). `Client::broadcast_time` /
+  `read_network_time`; CLI `onecontrol set-time [HH:MM]` (defaults to this
+  machine's local time). We encode local wall-clock as the epoch with timezone
+  byte 0 (device local == our local), which sidesteps the tz-byte semantics;
+  `time_since_clock_set=0` = "just set" (authoritative). Sent from our claimed
+  address; a single broadcast sets every device's RTC, which then free-runs. Not
+  hardware-tested.
 
 ### H-bridge movement (awning/slide/jack) — full layout (2026-07-20)
 Movement is **not** a special path: it is an ordinary `COMMAND` (130) frame to
