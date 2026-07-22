@@ -590,6 +590,71 @@ impl Client {
         Ok(())
     }
 
+    /// Write one PID to `target` (must already have an open Diagnostic session):
+    /// send a `PID_READ_WRITE` REQUEST and confirm via the echoed read-back
+    /// (`readback == value`). Retransmits a few times (the app retries at 250 ms,
+    /// 6 s timeout). Returns whether the write was confirmed.
+    pub fn pid_write(&mut self, src: u8, target: u8, pid: u16, value: u64) -> io::Result<bool> {
+        let frame = session::build_frame(
+            session::MSG_REQUEST,
+            src,
+            target,
+            session::REQUEST_PID_READ_WRITE,
+            &session::msg::pid_write(pid, value),
+        );
+        for _ in 0..6 {
+            self.send_frame(&frame)?;
+            let mut ok = false;
+            self.read_frames_for(Duration::from_millis(400), |f| {
+                if f.src == target && session::msg::parse_pid_response(pid, f) == Some(value) {
+                    ok = true;
+                }
+            })?;
+            if ok {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Set the generator's quiet-hours schedule via PID writes under one held
+    /// Diagnostic session. Writes `GENERATOR_QUIET_HOURS_ENABLED` (155) plus, when
+    /// provided, start (148) / end (149) minutes-since-midnight and the
+    /// disabled-days mask (447). Returns `(session_opened, [(pid_label, ok)…])`.
+    pub fn set_quiet_hours(
+        &mut self,
+        src: u8,
+        target: u8,
+        enabled: bool,
+        start_min: Option<u16>,
+        end_min: Option<u16>,
+        disabled_days: Option<u8>,
+    ) -> io::Result<(bool, Vec<(&'static str, bool)>)> {
+        let sess = session::DIAGNOSTIC;
+        let opened = self.open_session(src, target, sess)?;
+        if !opened {
+            return Ok((false, Vec::new()));
+        }
+        let mut results: Vec<(&'static str, bool)> = Vec::new();
+        // Heartbeat before each write so the session never lapses mid-batch.
+        let mut writes: Vec<(&'static str, u16, u64)> = vec![("enabled", 155, enabled as u64)];
+        if let Some(s) = start_min {
+            writes.push(("start", 148, s as u64));
+        }
+        if let Some(e) = end_min {
+            writes.push(("end", 149, e as u64));
+        }
+        if let Some(d) = disabled_days {
+            writes.push(("days", 447, d as u64));
+        }
+        for (label, pid, value) in writes {
+            self.session_heartbeat(src, target, sess)?;
+            results.push((label, self.pid_write(src, target, pid, value)?));
+        }
+        self.close_session(src, target, sess).ok();
+        Ok((true, results))
+    }
+
     /// High-level one-shot: claim an address (unless `src_override` is set), open
     /// a `RemoteControl` session to `target`, send `cmd`, note any device
     /// response, then close the session. This is the full, faithful path the app

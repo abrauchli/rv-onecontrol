@@ -86,9 +86,23 @@ pub fn dimmable(brightness: u8) -> Command {
     (0x00, vec![DIM_ON, brightness, 0, c[0], c[1], c[0], c[1], 0])
 }
 
+// ---------------------------------------------------------------------------
+// Generator Genie on/off (`LogicalDeviceGeneratorGenieCommand`, assembly 177):
+// command_byte = 0, `data[0]` = 2 (on) / 1 (off).
+
+pub fn generator(on: bool) -> Command {
+    (0x00, vec![if on { 2 } else { 1 }])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generator_on_off() {
+        assert_eq!(generator(true), (0x00, vec![2]));
+        assert_eq!(generator(false), (0x00, vec![1]));
+    }
 
     #[test]
     fn relay_type1_matches_capture() {

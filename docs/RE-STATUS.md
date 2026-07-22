@@ -155,7 +155,29 @@ does) is the fix. Interior lights confirmed **Dimmable**.
 **Not yet directly exercised (likely fine):** slides (same H-bridge module as the
 awning); dimmable brightness *levels* (type + on/off confirmed, the 0–255 scaling
 is decompile-derived); Type2 relay/H-bridge devices (this coach's movers are all
-Type1); levelers/HVAC/generator (enumerate fine, not wired as commands).
+Type1); levelers/HVAC (enumerate fine, not wired as commands).
+
+### Generator on/off + PID writes (quiet hours) (2026-07-21)
+Two new capabilities, both decoded from the app:
+- **Generator on/off** — a plain `COMMAND` (130) to the Generator Genie (device
+  type 24), opcode 0, data `[0x02]`=on / `[0x01]`=off, under a RemoteControl
+  session (`LogicalDeviceGeneratorGenieCommand`, assembly 177). CLI:
+  `onecontrol generator on|off`.
+- **PID-write subsystem (new)** — a second write path beyond COMMAND frames.
+  A PID write is `REQUEST` (128) opcode **17** (`PID_READ_WRITE`), data
+  `[PID u16 BE][value 48-bit BE]` (value always 6 bytes, left-zero-padded), and
+  success is the echoed read-back in `RESPONSE`/17 (`readback == written`; no ACK
+  opcode). It requires a **Diagnostic** session (SESSION_ID **2**, not
+  RemoteControl 4) held across the batch with heartbeats. Ported to
+  `session::msg::pid_write` / `Client::pid_write`.
+- **Quiet hours** uses four PID writes to the generator:
+  `GENERATOR_QUIET_HOURS_ENABLED`=155 (u8 0/1), `_START_TIME`=148 and
+  `_END_TIME`=149 (u16 **minutes since midnight**), `QUIET_HOURS_DISABLED_DAYS`=447
+  (u8 day mask: Sun=1…Sat=0x40 — days quiet hours does NOT apply). CLI:
+  `onecontrol generator quiet-hours --enable --start 22:00 --end 08:00 [--days sat,sun]`
+  / `--disable`. Note quiet hours suppresses **auto-start**; it doesn't stop a
+  running generator. **Neither is hardware-tested yet** (esp. whether the coach
+  grants us a Diagnostic session for the PID writes).
 
 ### H-bridge movement (awning/slide/jack) — full layout (2026-07-20)
 Movement is **not** a special path: it is an ordinary `COMMAND` (130) frame to

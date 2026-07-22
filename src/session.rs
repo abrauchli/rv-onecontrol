@@ -57,6 +57,12 @@ pub const SESSION_END: u8 = 69;
 /// 105:135). A no-op if the bus isn't in a lockout; lights are never gated by it.
 pub const REQUEST_DISABLE_LOCKOUT: u8 = 2;
 
+/// REQUEST opcode 17 — PID read/write (`PID_READ_WRITE`, 091:3346). A write is a
+/// REQUEST(128) with this opcode and payload `[PID u16 BE][value 48-bit BE]`;
+/// the device replies RESPONSE(129)/17 echoing `[PID][new value]`. Requires a
+/// **Diagnostic** session (id 2) on the target.
+pub const REQUEST_PID_READ_WRITE: u8 = 17;
+
 /// A `SESSION_ID`: its 16-bit id and the secret `Cypher` that seeds `encrypt`
 /// (`IDS.Core.IDS_CAN.SESSION_ID`, assembly 092). Device commands use
 /// [`REMOTE_CONTROL`].
@@ -250,6 +256,29 @@ pub mod msg {
         d.extend_from_slice(&mac);
         d
     }
+
+    /// A PID-write `PID_READ_WRITE` payload: `[PID u16 BE][value 48-bit BE]`.
+    /// The value is always the full 48 bits, left-zero-padded (`RequestWrite`,
+    /// 091:10541); a `UINT8`/`UINT16` PID just uses the low byte(s).
+    pub fn pid_write(pid: u16, value: u64) -> Vec<u8> {
+        let mut d = pid.to_be_bytes().to_vec();
+        d.extend_from_slice(&value.to_be_bytes()[2..8]); // low 48 bits, big-endian
+        d
+    }
+
+    /// Read back the value from a `PID_READ_WRITE` response (`RESPONSE`, opcode
+    /// 17, data `[PID u16 BE][value…BE]`); success is `readback == written`.
+    pub fn parse_pid_response(pid: u16, f: &RxFrame) -> Option<u64> {
+        if f.msg_type == MSG_RESPONSE
+            && f.opcode == REQUEST_PID_READ_WRITE
+            && f.data.len() >= 2
+            && u16::from_be_bytes([f.data[0], f.data[1]]) == pid
+        {
+            Some(f.data[2..].iter().fold(0u64, |acc, &b| (acc << 8) | b as u64))
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -326,6 +355,24 @@ mod tests {
             data: vec![0x00, 0x04, 0x11, 0x22, 0x33, 0x44],
         };
         assert_eq!(msg::parse_seed_response(s, &resp), Some(0x1122_3344));
+    }
+
+    #[test]
+    fn pid_write_payloads() {
+        // Quiet-hours sample writes (payload = [PID u16 BE][value 48-bit BE]).
+        assert_eq!(msg::pid_write(155, 1), vec![0x00, 0x9b, 0, 0, 0, 0, 0, 0x01]);
+        assert_eq!(msg::pid_write(148, 1320), vec![0x00, 0x94, 0, 0, 0, 0, 0x05, 0x28]);
+        assert_eq!(msg::pid_write(149, 480), vec![0x00, 0x95, 0, 0, 0, 0, 0x01, 0xe0]);
+        assert_eq!(msg::pid_write(447, 0), vec![0x01, 0xbf, 0, 0, 0, 0, 0, 0]);
+        // Round-trips as a REQUEST opcode-17 frame, and the response reads back.
+        let resp = RxFrame {
+            msg_type: MSG_RESPONSE,
+            src: 0x7c,
+            target: 0x20,
+            opcode: REQUEST_PID_READ_WRITE,
+            data: vec![0x00, 0x94, 0x05, 0x28],
+        };
+        assert_eq!(msg::parse_pid_response(148, &resp), Some(1320));
     }
 
     #[test]

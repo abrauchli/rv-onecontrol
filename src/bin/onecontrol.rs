@@ -95,6 +95,11 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         secs: u64,
     },
+    /// Control the generator (Generator Genie): on/off, or quiet-hours schedule.
+    Generator {
+        #[command(subcommand)]
+        action: GeneratorAction,
+    },
     /// Save a persistent label for a device id: `name 0x79 Fuel`.
     Name { id: String, label: String },
     /// Find the OneControl gateway on the current network.
@@ -146,6 +151,37 @@ enum Command {
 enum WifiAction {
     /// Connect to a WiFi network by SSID.
     Connect { ssid: String },
+}
+
+#[derive(Subcommand)]
+enum GeneratorAction {
+    /// Start the generator.
+    On,
+    /// Stop the generator.
+    Off,
+    /// Set or clear the auto-start quiet-hours window (suppresses auto-start; it
+    /// does not stop a generator that's already running).
+    ///
+    ///   generator quiet-hours --enable --start 22:00 --end 08:00
+    ///   generator quiet-hours --enable --start 22:00 --end 08:00 --days sat,sun
+    ///   generator quiet-hours --disable
+    QuietHours {
+        /// Enable quiet hours (requires --start and --end).
+        #[arg(long)]
+        enable: bool,
+        /// Disable quiet hours.
+        #[arg(long)]
+        disable: bool,
+        /// Window start, HH:MM (24-hour).
+        #[arg(long)]
+        start: Option<String>,
+        /// Window end, HH:MM (24-hour).
+        #[arg(long)]
+        end: Option<String>,
+        /// Days quiet hours does NOT apply, e.g. `sat,sun` (default: every day).
+        #[arg(long)]
+        days: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -234,6 +270,7 @@ impl Cli {
                 }
                 Ok(ExitCode::SUCCESS)
             }
+            Command::Generator { action } => self.generator(action),
             Command::Name { id, label } => {
                 let Some((id, _)) = config::parse_line(&format!("{id}={label}")) else {
                     eprintln!("bad id '{id}' (expected 0xNN or decimal)");
@@ -565,6 +602,111 @@ impl Cli {
             println!("0x{dev:02x} {dir}: done ({secs:.1}s), stopped");
         } else {
             println!("0x{dev:02x} {dir}: stopped (interrupted)");
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+
+    /// Generator on/off (a COMMAND) or quiet-hours (PID writes under a Diagnostic
+    /// session). Finds the Generator Genie (device type 24) by enumeration.
+    fn generator(&self, action: &GeneratorAction) -> io::Result<ExitCode> {
+        use rv_onecontrol::descriptors::Kind;
+        use rv_onecontrol::session;
+
+        // Validate/parse quiet-hours args up front (fail before connecting).
+        let qh = if let GeneratorAction::QuietHours { enable, disable, start, end, days } = action {
+            if enable == disable {
+                eprintln!("specify exactly one of --enable / --disable");
+                return Ok(ExitCode::FAILURE);
+            }
+            let start_min = match start.as_deref().map(parse_hhmm) {
+                Some(Some(m)) => Some(m),
+                Some(None) => {
+                    eprintln!("bad --start (expected HH:MM, 24-hour)");
+                    return Ok(ExitCode::FAILURE);
+                }
+                None => None,
+            };
+            let end_min = match end.as_deref().map(parse_hhmm) {
+                Some(Some(m)) => Some(m),
+                Some(None) => {
+                    eprintln!("bad --end (expected HH:MM, 24-hour)");
+                    return Ok(ExitCode::FAILURE);
+                }
+                None => None,
+            };
+            let days_mask = match days.as_deref().map(parse_days) {
+                Some(Some(m)) => Some(m),
+                Some(None) => {
+                    eprintln!("bad --days (expected e.g. sat,sun)");
+                    return Ok(ExitCode::FAILURE);
+                }
+                None => None,
+            };
+            if *enable && (start_min.is_none() || end_min.is_none()) {
+                eprintln!("--enable requires --start HH:MM and --end HH:MM");
+                return Ok(ExitCode::FAILURE);
+            }
+            Some((*enable, start_min, end_min, days_mask))
+        } else {
+            None
+        };
+
+        let mut c = self.connect()?;
+        eprintln!("finding the generator (enumerating ~3s)…");
+        let devices = c.enumerate_devices(Duration::from_secs(3))?;
+        let gens: Vec<_> = devices.iter().filter(|d| d.kind() == Kind::Generator).cloned().collect();
+        let dev = match gens.len() {
+            0 => {
+                eprintln!("no Generator Genie (device type 24) found on the bus.");
+                return Ok(ExitCode::FAILURE);
+            }
+            1 => gens[0].clone(),
+            _ => {
+                eprintln!("multiple generators — target by address (`set 0xNN …`):");
+                for d in &gens {
+                    eprintln!("  0x{:02x}  {}", d.address, d.name());
+                }
+                return Ok(ExitCode::FAILURE);
+            }
+        };
+        eprintln!("dev:   0x{:02x}  {}", dev.address, dev.name());
+        let src = self.resolve_src(&mut c)?;
+
+        match action {
+            GeneratorAction::On | GeneratorAction::Off => {
+                let on = matches!(action, GeneratorAction::On);
+                println!(
+                    "0x{:02x} {} -> generator {}",
+                    dev.address,
+                    dev.name(),
+                    if on { "ON (start)" } else { "OFF (stop)" }
+                );
+                let sess = session::REMOTE_CONTROL;
+                let opened = c.open_session(src, dev.address, sess)?;
+                c.send_command(src, dev.address, &command::generator(on))?;
+                report_command(&mut c, dev.address, opened)?;
+                c.close_session(src, dev.address, sess).ok();
+            }
+            GeneratorAction::QuietHours { .. } => {
+                let (enabled, start_min, end_min, days_mask) = qh.unwrap();
+                eprintln!(
+                    "quiet hours: {}{}{}{}",
+                    if enabled { "ENABLE" } else { "DISABLE" },
+                    start_min.map(|m| format!(", start {:02}:{:02}", m / 60, m % 60)).unwrap_or_default(),
+                    end_min.map(|m| format!(", end {:02}:{:02}", m / 60, m % 60)).unwrap_or_default(),
+                    days_mask.map(|d| format!(", off-days 0x{d:02x}")).unwrap_or_default(),
+                );
+                let (opened, results) =
+                    c.set_quiet_hours(src, dev.address, enabled, start_min, end_min, days_mask)?;
+                if !opened {
+                    eprintln!("warn:  could not open a Diagnostic session on 0x{:02x} — nothing written.", dev.address);
+                    eprintln!("       (the generator may not grant Diagnostic sessions to us.)");
+                    return Ok(ExitCode::FAILURE);
+                }
+                for (label, ok) in &results {
+                    println!("  {label}: {}", if *ok { "ok" } else { "FAILED (no read-back)" });
+                }
+            }
         }
         Ok(ExitCode::SUCCESS)
     }
@@ -936,6 +1078,37 @@ fn report_command(c: &mut Client, target: u8, session_opened: bool) -> io::Resul
         eprintln!("       (the gateway serves one client at a time).");
     }
     Ok(())
+}
+
+/// Parse `HH:MM` (24-hour) into minutes-since-midnight (0..1439).
+fn parse_hhmm(s: &str) -> Option<u16> {
+    let (h, m) = s.trim().split_once(':')?;
+    let h: u16 = h.trim().parse().ok()?;
+    let m: u16 = m.trim().parse().ok()?;
+    (h <= 23 && m <= 59).then_some(h * 60 + m)
+}
+
+/// Parse a day list (e.g. `sat,sun`) into the `QuietHoursDisabledDayFlag` mask
+/// (Sun=1, Mon=2, Tue=4, Wed=8, Thu=0x10, Fri=0x20, Sat=0x40).
+fn parse_days(s: &str) -> Option<u8> {
+    let mut mask = 0u8;
+    for part in s.split(',') {
+        let p = part.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        mask |= match p.as_str() {
+            "sun" | "sunday" => 0x01,
+            "mon" | "monday" => 0x02,
+            "tue" | "tues" | "tuesday" => 0x04,
+            "wed" | "wednesday" => 0x08,
+            "thu" | "thur" | "thurs" | "thursday" => 0x10,
+            "fri" | "friday" => 0x20,
+            "sat" | "saturday" => 0x40,
+            _ => return None,
+        };
+    }
+    Some(mask)
 }
 
 fn parse_u8(s: &str) -> Option<u8> {

@@ -39,6 +39,7 @@ pub enum Kind {
     TankSensor,
     BatteryMonitor,
     Hvac,
+    Generator,
     Other,
 }
 
@@ -52,6 +53,7 @@ pub fn kind(device_type: u8) -> Kind {
         10 => Kind::TankSensor,
         49 => Kind::BatteryMonitor,
         16 => Kind::Hvac,
+        24 => Kind::Generator,
         _ => Kind::Other,
     }
 }
