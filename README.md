@@ -294,6 +294,36 @@ Start with `RE-STATUS.md` when resuming this work.
   — Node-RED flows for the *cloud-bridge* generation of gateways (the bridge ran
   OpenHAB). Different transport from the local-WiFi model this crate targets.
 
+## Legal & trademarks
+
+This is an **independent, unofficial** project with **no affiliation with,
+endorsement by, or support from Lippert Components, Inc.** "OneControl", "MyRV",
+and "Lippert" are trademarks of Lippert Components, Inc.; they are used here
+purely nominatively, to describe the hardware this software interoperates with.
+
+The protocol implementation was developed for **interoperability**: it was
+reconstructed from observed network behavior (the author's own packet captures)
+and static analysis of the official app. Any algorithm described as recovered
+from the app (e.g. the session-key routine) is an **independent Rust
+reimplementation written to interoperate with the gateway** — **no vendor code,
+binaries, or decompiled assemblies are included in this repository or the
+published crate.** Reverse engineering for interoperability is permitted in many
+jurisdictions (e.g. 17 U.S.C. §1201(f) in the US); your local law and any
+applicable terms of service are your responsibility.
+
+Provided "as is", without warranty, under the license below. See the safety note
+above — this actuates real RV hardware; use it at your own risk.
+
 ## License
 
-MIT
+Licensed under either of
+
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this crate by you, as defined in the Apache-2.0 license, shall
+be dual-licensed as above, without any additional terms or conditions.
