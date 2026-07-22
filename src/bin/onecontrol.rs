@@ -24,6 +24,12 @@ struct Cli {
     #[arg(long, global = true)]
     src: Option<String>,
 
+    /// Proceed even if the gateway looks like the newer (MyRvLink) generation
+    /// this tool can't command. By default such a gateway aborts the command
+    /// with an explanation; `--force` sends the (likely-ignored) command anyway.
+    #[arg(long, global = true)]
+    force: bool,
+
     #[command(subcommand)]
     cmd: Command,
 }
@@ -126,12 +132,13 @@ enum Command {
     Dump { name: String, state: OnOff },
     /// COBS-frame and send a raw MyRvLink payload given as hex.
     Raw { hex: String },
-    /// Detect which MyRvLink protocol generation the gateway speaks.
+    /// Detect which protocol generation the gateway speaks.
     ///
-    /// The current app uses "v2" (gateway pushes a 13-byte GatewayInformation
-    /// event carrying the DeviceTableId); older firmware uses the "old-gen"
-    /// protocol this tool's commands are built on. If your commands are silently
-    /// ignored, run this first — it tells you which grammar the coach expects.
+    /// The newer generation (MyRvLink) pushes a 13-byte GatewayInformation event
+    /// carrying a DeviceTableId; the older generation (IdsCan) — the one this
+    /// tool's commands are built on — does not. Commands auto-run this check and
+    /// abort on a newer gateway (override with --force); run it yourself anytime
+    /// to see which grammar your coach expects.
     Probe {
         #[arg(long, default_value_t = 5)]
         secs: u64,
@@ -266,6 +273,9 @@ impl Cli {
                 let addr = self.addr()?;
                 eprintln!("enumerating on {addr} for {secs}s (passive; reading identity broadcasts)…");
                 let mut c = Client::connect(&addr)?;
+                if !self.check_generation(&mut c)? {
+                    return Ok(ExitCode::FAILURE);
+                }
                 let mut devices = c.enumerate_devices(Duration::from_secs(*secs))?;
                 if devices.is_empty() {
                     println!("No identified devices. Is this the coach's MyRV_* network, and is the");
@@ -355,16 +365,18 @@ impl Cli {
                 match gw {
                     Some(p) => {
                         let table_id = p[4];
-                        println!("Generation: v2 (current app protocol)");
+                        println!("Generation: NEWER (MyRvLink) — NOT commanded by this tool");
                         println!("  GatewayInformation: {}", hex(&p));
                         println!("  DeviceTableId: 0x{table_id:02x}  ProtoVerMajor: 0x{:02x}  DeviceCount: {}", p[1], p[3]);
-                        println!("\nThis coach speaks v2 — this tool's `set`/`awning` commands use the");
-                        println!("OLDER grammar and will be ignored. v2 command support is needed");
-                        println!("(addressing is DeviceTableId 0x{table_id:02x} + device id; state 0x00/0x01).");
+                        println!("\nThis coach speaks the newer MyRvLink grammar (DeviceTableId 0x{table_id:02x} +");
+                        println!("device id; state 0x00/0x01). This tool implements the OLDER IdsCan");
+                        println!("generation, so its `set`/`awning`/`generator` commands will be ignored");
+                        println!("here (they abort with this warning unless you pass --force). MyRvLink");
+                        println!("command support isn't built yet.");
                     }
                     None => {
-                        println!("Generation: old-gen (this tool's command grammar)");
-                        println!("  {oldgen}/{total} short status frames; no v2 GatewayInformation seen.");
+                        println!("Generation: OLDER (IdsCan) — this tool's command grammar");
+                        println!("  {oldgen}/{total} short status frames; no MyRvLink GatewayInformation seen.");
                         println!("\nCommands should apply. If they don't, the cause is a wrong device id");
                         println!("or the subscribe-burst precondition — not the protocol generation.");
                     }
@@ -454,6 +466,29 @@ impl Cli {
         Client::connect(self.addr()?)
     }
 
+    /// Probe an open connection for the gateway's protocol generation and decide
+    /// whether to go ahead. This tool commands the **older (IdsCan)** generation;
+    /// a **newer (MyRvLink)** gateway announces itself with a `GatewayInformation`
+    /// event on connect and silently ignores our command grammar. Returns `false`
+    /// (caller should abort) when such a gateway is seen and `--force` is absent.
+    ///
+    /// A miss (short window, or a slot lingering from a previous session) just
+    /// proceeds — same as before this check existed — so it never blocks a
+    /// supported coach.
+    fn check_generation(&self, c: &mut Client) -> io::Result<bool> {
+        let (gw, _total, _oldgen) = c.probe_generation(GEN_PROBE)?;
+        if let Some(info) = gw {
+            warn_newer_generation(&info);
+            if self.force {
+                eprintln!("       --force: sending anyway (the command will very likely be ignored).");
+            } else {
+                eprintln!("       aborting. Re-run with --force to send the command regardless.");
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Resolve our source CAN address: the `--src` override, else claim one the
     /// way the app does (listen, pick a free address, broadcast a claim).
     fn resolve_src(&self, c: &mut Client) -> io::Result<u8> {
@@ -480,6 +515,9 @@ impl Cli {
             }
         }
         let mut c = self.connect()?;
+        if !self.check_generation(&mut c)? {
+            return Ok(ExitCode::FAILURE);
+        }
 
         // Fast path: explicit address + explicit --kind needs no enumeration.
         let (dev, colors) = if let (Some(addr), Some(_)) = (parse_u8(device), kind) {
@@ -578,6 +616,9 @@ impl Cli {
         };
 
         let mut c = self.connect()?;
+        if !self.check_generation(&mut c)? {
+            return Ok(ExitCode::FAILURE);
+        }
 
         // Resolve the mover by name (as shown by `devices`) or 0xNN.
         let dev = if let Some(addr) = parse_u8(device) {
@@ -701,6 +742,9 @@ impl Cli {
         };
 
         let mut c = self.connect()?;
+        if !self.check_generation(&mut c)? {
+            return Ok(ExitCode::FAILURE);
+        }
         eprintln!("finding the generator (enumerating ~3s)…");
         let devices = c.enumerate_devices(Duration::from_secs(3))?;
         let gens: Vec<_> = devices.iter().filter(|d| d.kind() == Kind::Generator).cloned().collect();
@@ -791,6 +835,9 @@ impl Cli {
             }
         };
         let mut c = self.connect()?;
+        if !self.check_generation(&mut c)? {
+            return Ok(ExitCode::FAILURE);
+        }
         eprintln!("reading the coach clock (~3s)…");
         match c.read_network_time(Duration::from_secs(3))? {
             Some((e, tz)) => eprintln!("coach clock now: {} (tz byte 0x{tz:02x})", fmt_epoch_2000(e)),
@@ -819,6 +866,9 @@ impl Cli {
         eprintln!("listening on {addr} for {secs}s…");
         let mut latest: BTreeMap<u8, Sample> = BTreeMap::new();
         let mut c = Client::connect(&addr)?;
+        if !self.check_generation(&mut c)? {
+            return Ok(ExitCode::FAILURE);
+        }
         c.read_payloads_for(Duration::from_secs(secs), |p| {
             if let Some((id, s)) = status::parse(p) {
                 latest.insert(id, s);
@@ -1148,6 +1198,24 @@ fn command_for_kind(kind: &str, action: &Action, rgb: [u8; 3]) -> Option<command
 /// Report whether a command's session opened and the device responded. Reads
 /// briefly for any frame from the target — a status echo is evidence the
 /// command was received.
+/// How long the pre-command generation check listens for a `GatewayInformation`
+/// event. The newer gateway pushes it right on connect, so a short window
+/// catches it; keep it small since it precedes every command.
+const GEN_PROBE: Duration = Duration::from_millis(1500);
+
+/// Warn (on stderr) that this gateway speaks the newer **MyRvLink** generation,
+/// which this tool doesn't command — it implements the older **IdsCan** grammar.
+/// `info` is the raw `GatewayInformation` payload (`[1]`=ProtoVerMajor,
+/// `[4]`=DeviceTableId). Shared by the pre-command check and `probe`.
+fn warn_newer_generation(info: &[u8]) {
+    let proto = info.get(1).copied().unwrap_or(0);
+    let table_id = info.get(4).copied().unwrap_or(0);
+    eprintln!("warn:  this gateway speaks the NEWER (MyRvLink) generation — it opened with a");
+    eprintln!("       GatewayInformation event (protocol major 0x{proto:02x}, DeviceTableId 0x{table_id:02x}).");
+    eprintln!("       This tool commands the OLDER (IdsCan) generation, so `set`/`awning`/");
+    eprintln!("       `generator`/`status` here won't be honored. MyRvLink support isn't built yet.");
+}
+
 fn report_command(c: &mut Client, target: u8, session_opened: bool) -> io::Result<()> {
     if session_opened {
         eprintln!("ok:    session open (0x{target:02x})");

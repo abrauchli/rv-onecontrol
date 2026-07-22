@@ -56,6 +56,32 @@ pinned byte-for-byte in `tests/protocol.rs`: the library's COBS encoder
 regenerates each captured wire frame exactly, and its decoder round-trips them
 back to the payload.
 
+## Compatibility (which coaches this works on)
+
+The OneControl app talks to gateways through **two different protocol
+generations**, and this tool implements **one** of them:
+
+- **IdsCan** (IDS-CAN bridged over TCP) — the **older/direct generation** this
+  crate speaks. Reconstructed from a ~2019 coach.
+- **MyRvLink** — a **newer generation** (the app *rejects gateways below v5* on
+  this path). Different command grammar, addressing, and framing. **Not
+  implemented here yet.**
+
+Generation tracks the **gateway firmware**, not the model year, so a newer coach
+*may* still be IdsCan — you have to check. The tool checks for you: every command
+(`status`, `set`, `on`/`off`, `awning`, `generator`, `set-time`) runs a quick
+probe on connect and, if it sees a newer (MyRvLink) gateway, **aborts with an
+explanation instead of silently doing nothing**. Pass **`--force`** to send the
+(likely-ignored) command anyway. To check without sending anything:
+
+```sh
+onecontrol probe        # -> "Generation: OLDER (IdsCan)"  = supported
+                        #    "Generation: NEWER (MyRvLink)" = not commanded yet
+```
+
+If yours is MyRvLink and you'd like it supported, an IdsCan→MyRvLink capture is
+what's needed — see `docs/RE-STATUS.md`.
+
 ## Install / build
 
 ```sh
@@ -268,12 +294,15 @@ against a decrypted capture (`cobs_decode.py` is the transport decoder).
 | Device ids `0x67/0x70/0xd4/0x4d/0xa6`        | Medium    | Correct for the captured coach; yours may differ |
 | No auth/pairing needed before commands       | Medium    | The captured app just opened TCP and talked |
 
-If synthesized commands are ignored by your gateway, the most likely culprit is
-the **bus id** (byte 3) — the tool auto-detects it from the status stream, but if
-no status is seen it falls back to `0xd6` and prints so. Run any command and
-check the `bus: 0xNN (discovered)` line. Slides, jacks, and HVAC aren't ported
-yet — the command types exist in the app (see `docs/APP-INTERNALS.md`); RGB,
-awning, leveler, and dimming are now understood (see `docs/PROTOCOL.md`).
+If synthesized commands are ignored by your gateway, first rule out a **protocol
+generation** mismatch — a newer (MyRvLink) gateway ignores this tool's grammar
+entirely (see [Compatibility](#compatibility-which-coaches-this-works-on); the
+tool now aborts with a warning when it detects one). On a supported (IdsCan)
+gateway, the next suspect is the **device address/type** — enumerate with
+`onecontrol devices` and target by the app's own name rather than a guessed id.
+Slides, jacks, and HVAC aren't ported yet — the command types exist in the app
+(see `docs/APP-INTERNALS.md`); RGB, awning, leveler, and dimming are understood
+(see `docs/PROTOCOL.md`).
 
 **Safety:** this can actuate real RV hardware (pumps, heaters, slides on other
 ids). Test with a harmless load (a light) first, and never actuate motorized
