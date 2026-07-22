@@ -191,6 +191,23 @@ enum GeneratorAction {
         #[arg(long)]
         days: Option<String>,
     },
+    /// Configure auto-start. Set any of: low-voltage threshold, run duration,
+    /// and minimum off-time between runs.
+    ///
+    ///   generator auto-start --min-voltage 12.0 --duration 60 --off-time 120
+    ///   generator auto-start --min-voltage off
+    AutoStart {
+        /// Auto-start when the battery drops below this voltage (e.g. 12.0), or
+        /// `off` to disable low-voltage auto-start.
+        #[arg(long)]
+        min_voltage: Option<String>,
+        /// Auto-run duration in minutes (e.g. 60).
+        #[arg(long)]
+        duration: Option<u16>,
+        /// Minimum off-time between auto-runs, in minutes (e.g. 120).
+        #[arg(long = "off-time")]
+        off_time: Option<u16>,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -661,6 +678,28 @@ impl Cli {
             None
         };
 
+        // Pre-parse auto-start args (fail before connecting).
+        let auto = if let GeneratorAction::AutoStart { min_voltage, duration, off_time } = action {
+            let lv = match min_voltage.as_deref() {
+                None => None,
+                Some(s) if s.eq_ignore_ascii_case("off") => Some(rv_onecontrol::client::LowVoltage::Disable),
+                Some(s) => match s.parse::<f32>() {
+                    Ok(v) if v > 0.0 && v < 30.0 => Some(rv_onecontrol::client::LowVoltage::Volts(v)),
+                    _ => {
+                        eprintln!("bad --min-voltage '{s}' (expected e.g. 12.0, or off)");
+                        return Ok(ExitCode::FAILURE);
+                    }
+                },
+            };
+            if lv.is_none() && duration.is_none() && off_time.is_none() {
+                eprintln!("nothing to set — pass --min-voltage, --duration, and/or --off-time");
+                return Ok(ExitCode::FAILURE);
+            }
+            Some((lv, *duration, *off_time))
+        } else {
+            None
+        };
+
         let mut c = self.connect()?;
         eprintln!("finding the generator (enumerating ~3s)…");
         let devices = c.enumerate_devices(Duration::from_secs(3))?;
@@ -711,6 +750,27 @@ impl Cli {
                 if !opened {
                     eprintln!("warn:  could not open a Diagnostic session on 0x{:02x} — nothing written.", dev.address);
                     eprintln!("       (the generator may not grant Diagnostic sessions to us.)");
+                    return Ok(ExitCode::FAILURE);
+                }
+                for (label, ok) in &results {
+                    println!("  {label}: {}", if *ok { "ok" } else { "FAILED (no read-back)" });
+                }
+            }
+            GeneratorAction::AutoStart { .. } => {
+                let (lv, duration, off_time) = auto.unwrap();
+                eprintln!(
+                    "auto-start:{}{}{}",
+                    match lv {
+                        Some(rv_onecontrol::client::LowVoltage::Disable) => " low-voltage OFF".to_string(),
+                        Some(rv_onecontrol::client::LowVoltage::Volts(v)) => format!(" low-voltage {v}V"),
+                        None => String::new(),
+                    },
+                    duration.map(|d| format!(", duration {d}m")).unwrap_or_default(),
+                    off_time.map(|o| format!(", off-time {o}m")).unwrap_or_default(),
+                );
+                let (opened, results) = c.set_auto_start(src, dev.address, lv, duration, off_time)?;
+                if !opened {
+                    eprintln!("warn:  could not open a Diagnostic session on 0x{:02x} — nothing written.", dev.address);
                     return Ok(ExitCode::FAILURE);
                 }
                 for (label, ok) in &results {

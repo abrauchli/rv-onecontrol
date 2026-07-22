@@ -189,6 +189,18 @@ Two new capabilities, both decoded from the app:
   `time_since_clock_set=0` = "just set" (authoritative). Sent from our claimed
   address; a single broadcast sets every device's RTC, which then free-runs. Not
   hardware-tested.
+- **Generator auto-start config** — three more PID writes (Diagnostic session),
+  CLI `generator auto-start [--min-voltage <V|off>] [--duration <min>]
+  [--off-time <min>]`: `GENERATOR_AUTO_START_LOW_VOLTAGE`=150 (u32 **16.16
+  fixed-point volts**, raw = V×65536) gated by `..._ENABLED`=446 (u8; `off` →
+  446=0, a voltage → 150=V×65536 then 446=1), `GENERATOR_AUTO_RUN_DURATION_MINUTES`
+  =152 (u16 min), `GENERATOR_AUTO_RUN_MIN_OFF_TIME_MINUTES`=153 (u16 min). Mirrors
+  the app's `PerformCommand(AutoStart*Mode)` (assembly 177).
+
+**Confirmed on hardware (2026-07-21, later):** generator on/off; **generator quiet
+hours** — which validates the whole PID-write subsystem AND that the coach grants
+us a **Diagnostic session**, plus `set-time`. So auto-start (same path, same
+session) is high-confidence.
 
 ### H-bridge movement (awning/slide/jack) — full layout (2026-07-20)
 Movement is **not** a special path: it is an ordinary `COMMAND` (130) frame to

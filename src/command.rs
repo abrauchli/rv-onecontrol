@@ -94,6 +94,13 @@ pub fn generator(on: bool) -> Command {
     (0x00, vec![if on { 2 } else { 1 }])
 }
 
+/// The generator auto-start low-voltage threshold as the device's 16.16
+/// fixed-point PID value (volts × 65536), per `GENERATOR_AUTO_START_LOW_VOLTAGE`
+/// (PID 150, scale 1/65536).
+pub fn volts_fixed(v: f32) -> u64 {
+    (v as f64 * 65536.0).round() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +109,13 @@ mod tests {
     fn generator_on_off() {
         assert_eq!(generator(true), (0x00, vec![2]));
         assert_eq!(generator(false), (0x00, vec![1]));
+    }
+
+    #[test]
+    fn low_voltage_fixed_point() {
+        assert_eq!(volts_fixed(12.0), 786_432);
+        assert_eq!(volts_fixed(11.5), 753_664);
+        assert_eq!(volts_fixed(12.5), 819_200);
     }
 
     #[test]

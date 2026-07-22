@@ -355,6 +355,15 @@ impl DeviceInfo {
     }
 }
 
+/// Generator auto-start low-voltage setting for [`Client::set_auto_start`].
+#[derive(Debug, Clone, Copy)]
+pub enum LowVoltage {
+    /// Disable low-voltage auto-start (writes the enable PID off).
+    Disable,
+    /// Enable and auto-start when the battery drops below this many volts.
+    Volts(f32),
+}
+
 /// Result of a high-level [`Client::control`] call, for reporting to the user.
 #[derive(Debug, Clone)]
 pub struct ControlOutcome {
@@ -682,6 +691,49 @@ impl Client {
         for (label, pid, value) in writes {
             self.session_heartbeat(src, target, sess)?;
             results.push((label, self.pid_write(src, target, pid, value)?));
+        }
+        self.close_session(src, target, sess).ok();
+        Ok((true, results))
+    }
+
+    /// Set the generator auto-start settings via PID writes under one held
+    /// Diagnostic session. Each is optional (only provided ones are written):
+    /// low-voltage threshold (disable, or a voltage → PID 150 + enable PID 446),
+    /// auto-run duration minutes (PID 152), and minimum off-time minutes (PID
+    /// 153). Matches the app's `PerformCommand(AutoStart*Mode)` (assembly 177).
+    pub fn set_auto_start(
+        &mut self,
+        src: u8,
+        target: u8,
+        low_voltage: Option<LowVoltage>,
+        duration_min: Option<u16>,
+        off_time_min: Option<u16>,
+    ) -> io::Result<(bool, Vec<(&'static str, bool)>)> {
+        let sess = session::DIAGNOSTIC;
+        let opened = self.open_session(src, target, sess)?;
+        if !opened {
+            return Ok((false, Vec::new()));
+        }
+        let mut results: Vec<(&'static str, bool)> = Vec::new();
+        let mut write = |c: &mut Self, label, pid, value| -> io::Result<()> {
+            c.session_heartbeat(src, target, sess)?;
+            let ok = c.pid_write(src, target, pid, value)?;
+            results.push((label, ok));
+            Ok(())
+        };
+        match low_voltage {
+            Some(LowVoltage::Disable) => write(self, "low-voltage-enabled", 446, 0)?,
+            Some(LowVoltage::Volts(v)) => {
+                write(self, "low-voltage", 150, crate::command::volts_fixed(v))?;
+                write(self, "low-voltage-enabled", 446, 1)?;
+            }
+            None => {}
+        }
+        if let Some(d) = duration_min {
+            write(self, "duration", 152, d as u64)?;
+        }
+        if let Some(o) = off_time_min {
+            write(self, "off-time", 153, o as u64)?;
         }
         self.close_session(src, target, sess).ok();
         Ok((true, results))
