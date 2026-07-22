@@ -138,6 +138,25 @@ First run against the real gateway (`MyRV_20218F1191800116`):
   `set … --kind relay|relay2|dimmable|rgb` (force a command type) and a decoded
   `monitor` that tallies live source addresses (the real device ids right now).
 
+### ✅ Working end-to-end (2026-07-21)
+With passive enumeration + name/auto-type targeting (the `descriptors` module,
+`Client::enumerate_devices`, `onecontrol devices`), the tool now controls the
+coach for real. **Confirmed on hardware:** address claim, session handshake
+(so `encrypt` is correct), COMMAND framing, RGB (rainbow/off/solid), awning
+movement **in AND out** (confirms the `MOVE_OUT=0x01` extend fix, the
+in-motion-lockout disarm, and Type1 H-bridge decoding), latching-relay switches
+(step light), and enumeration showing the app's exact names. The device-
+identification gap is closed: enumeration revealed the awning had reassigned
+`0xf4→0xa1` (the movers share one H-bridge module whose claimed-address block
+shifts between sessions) while the tank/pump module kept its addresses — so
+per-module address volatility is real, and targeting by name/MAC (as the app
+does) is the fix. Interior lights confirmed **Dimmable**.
+
+**Not yet directly exercised (likely fine):** slides (same H-bridge module as the
+awning); dimmable brightness *levels* (type + on/off confirmed, the 0–255 scaling
+is decompile-derived); Type2 relay/H-bridge devices (this coach's movers are all
+Type1); levelers/HVAC/generator (enumerate fine, not wired as commands).
+
 ### H-bridge movement (awning/slide/jack) — full layout (2026-07-20)
 Movement is **not** a special path: it is an ordinary `COMMAND` (130) frame to
 the mover's address under a `RemoteControl` session, from the recovered
