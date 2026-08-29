@@ -78,11 +78,14 @@ pub const DIM_ON: u8 = 1;
 
 /// Dimmable on at `brightness` (0..255). Off when `brightness == 0`.
 pub fn dimmable(brightness: u8) -> Command {
-    if brightness == 0 {
-        return (0x00, vec![DIM_OFF]);
-    }
     let cyc: u16 = 220; // DefaultCycleTime
     let c = cyc.to_be_bytes();
+    if brightness == 0 {
+        // The bare 1-byte [DIM_OFF] is accepted (the session opens and the
+        // device answers) but does nothing on a real fixture; it needs the same
+        // 8-byte shape as on, with the off code.
+        return (0x00, vec![DIM_OFF, 0, 0, c[0], c[1], c[0], c[1], 0]);
+    }
     (0x00, vec![DIM_ON, brightness, 0, c[0], c[1], c[0], c[1], 0])
 }
 

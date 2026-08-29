@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -23,6 +23,13 @@ struct Cli {
     /// address-claim step; handy if claiming is flaky or you know a free address.
     #[arg(long, global = true)]
     src: Option<String>,
+
+    /// Announce a CAN address claim before commanding, the way the app does.
+    /// Off by default: on the test coach a broadcast claim reliably stops the
+    /// RemoteControl session from opening, while quietly taking a free address
+    /// works. See `resolve_src`.
+    #[arg(long, global = true)]
+    claim: bool,
 
     /// Proceed even if the gateway looks like the newer (MyRvLink) generation
     /// this tool can't command. By default such a gateway aborts the command
@@ -497,14 +504,30 @@ impl Cli {
 
     /// Resolve our source CAN address: the `--src` override, else claim one the
     /// way the app does (listen, pick a free address, broadcast a claim).
-    fn resolve_src(&self, c: &mut Client) -> io::Result<u8> {
+    /// Resolve our source CAN address, avoiding `known_used` — the addresses the
+    /// caller saw while enumerating.
+    ///
+    /// **We do not broadcast an address claim by default.** Claiming is the
+    /// app's own procedure and is implemented in `Client::claim_address`, but on
+    /// the test coach broadcasting a claim reliably breaks the RemoteControl
+    /// session that follows: the seed request goes unanswered, for every device
+    /// and whichever address is claimed. Passing that *same* address via `--src`
+    /// — which skips the claim — succeeds every time. Until that's understood,
+    /// quietly taking a free address is what actually works; `--claim` opts back
+    /// into the announced claim.
+    fn resolve_src(&self, c: &mut Client, known_used: &HashSet<u8>) -> io::Result<u8> {
         if let Some(s) = self.src.as_deref().and_then(parse_u8) {
             eprintln!("src:   0x{s:02x} (--src override)");
             return Ok(s);
         }
-        eprintln!("src:   claiming a CAN address (listening ~1s)…");
-        let src = c.claim_address(app_mac(), None)?;
-        eprintln!("src:   0x{src:02x} (claimed)");
+        if self.claim {
+            eprintln!("src:   claiming a CAN address (listening ~1s)…");
+            let src = c.claim_address_avoiding(app_mac(), None, known_used)?;
+            eprintln!("src:   0x{src:02x} (claimed)");
+            return Ok(src);
+        }
+        let src = free_addr(known_used);
+        eprintln!("src:   0x{src:02x} (free address, unclaimed)");
         Ok(src)
     }
 
@@ -526,8 +549,12 @@ impl Cli {
         }
 
         // Fast path: explicit address + explicit --kind needs no enumeration.
-        let (dev, colors) = if let (Some(addr), Some(_)) = (parse_u8(device), kind) {
-            (rv_onecontrol::client::DeviceInfo::for_address(addr), std::collections::BTreeMap::new())
+        let (dev, colors, used) = if let (Some(addr), Some(_)) = (parse_u8(device), kind) {
+            (
+                rv_onecontrol::client::DeviceInfo::for_address(addr),
+                std::collections::BTreeMap::new(),
+                HashSet::new(),
+            )
         } else {
             eprintln!("resolving '{device}' (enumerating ~3s)…");
             let devices = c.enumerate_devices(Duration::from_secs(3))?;
@@ -549,7 +576,7 @@ impl Cli {
             } else {
                 std::collections::BTreeMap::new()
             };
-            (dev, colors)
+            (dev, colors, used_addrs(&devices))
         };
 
         let rgb_cur = colors.get(&dev.address).copied().filter(nonzero).unwrap_or(WHITE);
@@ -572,7 +599,7 @@ impl Cli {
             }
         };
 
-        let src = self.resolve_src(&mut c)?;
+        let src = self.resolve_src(&mut c, &used)?;
         println!("{label}");
         let sess = rv_onecontrol::session::REMOTE_CONTROL;
         let opened = c.open_session(src, dev.address, sess)?;
@@ -627,8 +654,8 @@ impl Cli {
         }
 
         // Resolve the mover by name (as shown by `devices`) or 0xNN.
-        let dev = if let Some(addr) = parse_u8(device) {
-            addr
+        let (dev, used) = if let Some(addr) = parse_u8(device) {
+            (addr, HashSet::new())
         } else {
             eprintln!("resolving '{device}' (enumerating ~3s)…");
             let devices = c.enumerate_devices(Duration::from_secs(3))?;
@@ -645,10 +672,10 @@ impl Cli {
             } else {
                 eprintln!("dev:   0x{:02x}  {}", d.address, d.name());
             }
-            d.address
+            (d.address, used_addrs(&devices))
         };
 
-        let src = self.resolve_src(&mut c)?;
+        let src = self.resolve_src(&mut c, &used)?;
 
         // Ctrl-C flips the flag; run_movement_session sees it and stops cleanly.
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -769,7 +796,7 @@ impl Cli {
             }
         };
         eprintln!("dev:   0x{:02x}  {}", dev.address, dev.name());
-        let src = self.resolve_src(&mut c)?;
+        let src = self.resolve_src(&mut c, &used_addrs(&devices))?;
 
         match action {
             GeneratorAction::On | GeneratorAction::Off => {
@@ -849,7 +876,10 @@ impl Cli {
             Some((e, tz)) => eprintln!("coach clock now: {} (tz byte 0x{tz:02x})", fmt_epoch_2000(e)),
             None => eprintln!("coach clock: no TIME broadcast seen (no clock authority active)."),
         }
-        let src = self.resolve_src(&mut c)?;
+        // We broadcast as clock authority, so a source address that collides
+        // with a live device would be just as harmful here.
+        let devices = c.enumerate_devices(Duration::from_secs(3))?;
+        let src = self.resolve_src(&mut c, &used_addrs(&devices))?;
         c.broadcast_time(src, epoch, 0)?;
         println!("set coach clock -> {human}");
         Ok(ExitCode::SUCCESS)
@@ -1194,6 +1224,24 @@ fn resolve_one(
 
 /// Auto-pick the command for a device from its enumerated `Kind`. Returns the
 /// command and a human label, or `None` if the action doesn't fit the device.
+/// Pick a source address nothing on the bus is using, without announcing it.
+///
+/// Starts high: enumeration shows real devices spread across the whole range,
+/// but the upper end is the least populated on the coaches seen so far.
+fn free_addr(known_used: &HashSet<u8>) -> u8 {
+    (0xb0..=0xef)
+        .chain(0x20..=0xaf)
+        .find(|a| session::is_valid_device_address(*a) && !known_used.contains(a))
+        .unwrap_or(0xb0)
+}
+
+/// Addresses currently owned by devices on the bus, so an address claim can
+/// avoid them. Enumeration sees far more of the bus than the claim's own short
+/// listen does.
+fn used_addrs(devices: &[rv_onecontrol::client::DeviceInfo]) -> HashSet<u8> {
+    devices.iter().map(|d| d.address).collect()
+}
+
 fn command_for_device(
     d: &rv_onecontrol::client::DeviceInfo,
     action: &Action,

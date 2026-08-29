@@ -456,8 +456,26 @@ impl Client {
     /// `mac` is our node identity (use a locally-administered value); a numeric-
     /// ally lower MAC wins contention. `preferred`, if free, is tried first.
     pub fn claim_address(&mut self, mac: [u8; 6], preferred: Option<u8>) -> io::Result<u8> {
+        self.claim_address_avoiding(mac, preferred, &std::collections::HashSet::new())
+    }
+
+    /// Like [`Self::claim_address`], but also avoids addresses the caller
+    /// already knows are taken.
+    ///
+    /// The ~1 s listen is **not** sufficient on its own. Identity broadcasts
+    /// rotate slowly enough that a short listen hears only part of the bus, so a
+    /// live device's address can look free and get claimed. Nothing reports the
+    /// conflict: sessions opened from a colliding source are simply never
+    /// acknowledged, which is indistinguishable from an unresponsive device.
+    /// Callers that have already enumerated should pass what they found.
+    pub fn claim_address_avoiding(
+        &mut self,
+        mac: [u8; 6],
+        preferred: Option<u8>,
+        known_used: &std::collections::HashSet<u8>,
+    ) -> io::Result<u8> {
         // 1. Listen to learn addresses currently on the bus.
-        let mut used = std::collections::HashSet::new();
+        let mut used = known_used.clone();
         self.read_frames_for(Duration::from_millis(1100), |f| {
             if session::is_valid_device_address(f.src) {
                 used.insert(f.src);

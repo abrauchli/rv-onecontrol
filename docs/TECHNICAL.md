@@ -79,6 +79,29 @@ tanks under "Switches". `status` seeds its `Registry` from the live enumeration
 (`Registry::learn`) for this reason; the ids in `Registry::default` are from one
 reference coach and are only a last resort when enumeration returns nothing.
 
+## Commanding gotchas
+
+Two things silently stop commands from working, both confirmed live:
+
+**Don't broadcast an address claim.** `Client::claim_address` implements the
+app's `AddressClaimManager` procedure, but announcing a claim reliably prevents
+the RemoteControl session that follows from opening — the seed request is never
+answered, for every device, whichever address is claimed. Supplying that *same*
+address via `--src`, which skips the claim, succeeds every time. The CLI
+therefore takes a free address quietly by default (`--claim` opts back in). The
+symptom is indistinguishable from a dead device: "no session ack", then "no
+response", while the target is visibly still broadcasting. Root cause not yet
+established — a plausible guess is that the claim triggers bus-wide address
+re-arbitration, so the target's address is stale by the time the session opens.
+
+**A dimmable's "off" needs the full 8-byte command.** The bare 1-byte
+`[DIM_OFF]` is *accepted* — the session opens and the device answers — but the
+fixture does not change. Off must use the same 8-byte shape as on
+(`[DIM_OFF, 0, 0, cyc_hi, cyc_lo, cyc_hi, cyc_lo, 0]`). Beware that a session
+ack and a device response do **not** confirm the command took effect; read the
+state back. Round-tripping does work: `set <light> 30` reads back as `30%`,
+which independently confirms the 0–255 level scale.
+
 ## What's implemented
 
 | Capability | Notes |
