@@ -123,10 +123,14 @@ Not yet wired as commands: levelers and HVAC/thermostat (they enumerate fine).
 | Transport (TCP 6969, COBS + CRC-8 seed `0x55`) | High | Decompiled; decodes 901/901 capture payloads, re-encodes byte-for-byte |
 | IdsCan CAN-frame model + RemoteControl session handshake | High | Decompiled and validated live on the coach |
 | Session key (TEA-variant `encrypt`) | High | Session opens against the real device |
-| Relay / RGB / dimmable / H-bridge command values | High | Decompiled and live-confirmed (RGB, awning in **and** out, step light) |
+| Relay / RGB / dimmable / H-bridge command values | High | Decompiled and live-confirmed (RGB, awning in **and** out, step light, dimmable on/off/level) |
+| Dimmable off needs the full 8-byte command | High | Live: the 1-byte form is acked and ignored |
+| Commanding without an address claim | High | Live: claiming blocks every session; `--src` works. **Why is unknown** |
 | Generator on/off, quiet-hours | High | Live-confirmed (also validates the PID-write / Diagnostic-session path) |
 | Generator auto-start, `set-time` | Medium | Same code paths as confirmed features; not separately exercised |
-| Status/telemetry decoding (tank %, battery V) | Medium | Capture-derived, test-validated, light live testing |
+| Tank % and switch decoding | High | Live-confirmed against known coach state (empty/⅔/full) |
+| Light state (`mode` on/off; dimmable level 0–255) | High | Live: `set … 30` reads back `30%`; off/on observed on real fixtures |
+| Battery volts | Medium | Capture-derived; on this coach the volts come from the generator module, not a `BatteryMonitor` |
 | Your coach's device addresses/types | Medium | Enumerated live; addresses can reassign between sessions |
 | Levelers / HVAC | Not wired | Enumerate, but no command support yet |
 

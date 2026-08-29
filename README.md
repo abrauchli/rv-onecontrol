@@ -201,6 +201,23 @@ supported coach, make sure you're targeting a real device from
 `onecontrol devices` — device addresses can change between sessions, so prefer
 the names it lists over a hard-coded `0xNN`.
 
+**"no session ack" / "no response" from a device that's clearly alive.** The
+tool picks an unused CAN address for itself instead of announcing a claim,
+because announcing one stops the device session from ever opening (why is still
+unknown). If you hit this anyway, name an address yourself:
+
+```sh
+onecontrol --src 0xb0 off "hutch light"    # any address no device is using
+onecontrol devices                         # the addresses already taken
+```
+
+`--claim` re-enables the announced claim if you want to experiment with it.
+
+**A command is acknowledged but nothing happens.** `ok: session open` and
+`ok: device responded` mean the device *received* the command, not that it
+acted on it — a wrong command shape gets acknowledged and ignored. Read the
+state back with `onecontrol status` rather than trusting the acks.
+
 **Can't find the gateway.** On some coaches the gateway sits on a different IP
 subnet than the one your laptop is given, so it isn't directly reachable. The
 tool can add the needed network route for you:

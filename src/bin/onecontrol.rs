@@ -19,8 +19,9 @@ struct Cli {
     #[arg(long, global = true)]
     addr: Option<String>,
 
-    /// Source CAN address (0xNN) to use instead of claiming one. Skips the
-    /// address-claim step; handy if claiming is flaky or you know a free address.
+    /// Source CAN address (0xNN) to speak as. By default a free one is chosen
+    /// from the enumerated bus; set this if a device won't answer (see
+    /// `onecontrol devices` for the addresses already taken).
     #[arg(long, global = true)]
     src: Option<String>,
 

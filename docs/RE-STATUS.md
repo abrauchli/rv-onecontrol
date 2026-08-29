@@ -3,10 +3,67 @@
 Working handoff for picking this back up in a later session. `PROTOCOL.md` is
 the reference spec; this file is the "where we are / what's next" log.
 
-_Last updated: 2026-07-20 (decoded the IdsCan backend end-to-end — the whole
-grammar is one CAN frame; the "movement transaction" is really the session
-handshake; commands need a live seed/key session. See "Root cause (2026-07-20)"
-directly below — it supersedes the 07-19 hypotheses.)_
+_Last updated: 2026-08-28 (live session against the coach: commands were failing
+for two unrelated reasons, `status` was showing a fraction of the bus, and light
+state was being decoded as colour. See "Live findings (2026-08-28)" directly
+below; the 07-20 protocol model itself is unchanged and still correct.)_
+
+## ✅ Live findings (2026-08-28): why commands and `status` were both lying
+
+All confirmed against the coach, not decompiled. Each was silent — no error, no
+warning — which is what made them expensive.
+
+**1. Broadcasting an address claim prevents any session from opening.** The
+`SESSION_REQUEST_SEED` goes unanswered for every device, whichever address is
+claimed, including one nothing else uses. Passing that *same* address via
+`--src` (which skips the claim) opens the session every time — verified both
+ways with 0x21. The CLI now takes a free address quietly by default; `--claim`
+opts back in. **Root cause still open.** A plausible guess is that the claim
+triggers bus-wide address re-arbitration, so the target's address is stale by
+the time we request a seed; that is untested. `Client::claim_address` is
+unchanged, so the experiment is easy to redo.
+
+**2. A session ack and a device response do NOT mean a command took effect.**
+A dimmable's off was sending a bare 1-byte `[DIM_OFF]`. The session opened, the
+device answered, and the fixture ignored it. Off needs the same 8-byte shape as
+on: `[DIM_OFF, 0, 0, cyc_hi, cyc_lo, cyc_hi, cyc_lo, 0]`. Always read state back
+before believing a command worked.
+
+**3. Light state is `08 03 <id> <mode> <a> <b> <c>`, and `mode` is on/off.**
+An off fixture sends an otherwise all-zero record, so testing for non-zero
+colour bytes (what we did) made every off light invisible in `status` — 9 of 11
+lights on this coach. `a b c` are a real RGB triple only for an RGB fixture; a
+**dimmable repeats its level** as `<level> 00 <level>`, so `01 87 00 87` was
+rendering as magenta `#870087` for a plain white ceiling light. Levels are
+0–255 (`0x87` = 135 can't be a percent); confirmed by round-trip, `set … 30`
+reads back `30%`.
+
+**4. Friendly names are bundled, never transmitted — confirmed twice.** A live
+30 s `--raw --subscribe` capture contains no name strings at all, matching the
+07-20 capture note. `FunctionName == 0` is the app's `UNKNOWN` sentinel and
+means an **unpopulated channel** (a spare tank input, an unwired H-bridge), not
+a decode failure; group devices by MAC and they line up as the unused outputs of
+modules whose other channels are named. The app hides them.
+
+**5. Telemetry category must come from `DeviceType`.** An empty tank and an off
+switch are both the byte `0`, so the old shape-guess filed empty tanks under
+"Switches" — a tank only landed correctly when it happened to be non-empty.
+Verified against known coach state (fuel/black empty, black 2 at ⅔, fresh/grey
+full).
+
+**6. The gateway dumps a burst of state right after connect.** Enumerating in a
+separate pass before listening swallows it, leaving the snapshot missing over
+half its devices. Identity and telemetry must be read in one pass.
+
+Also worth knowing: the reference-capture ids seeded into `status::Registry`
+belong to a *different* coach, and node addresses differ per coach — a stale id
+that happens to collide mislabels a live device (0x7c was hard-coded "Battery"
+but is this coach's Generator Genie). They are now a last resort only.
+
+_Last updated before this session: 2026-07-20 (decoded the IdsCan backend
+end-to-end — the whole grammar is one CAN frame; the "movement transaction" is
+really the session handshake; commands need a live seed/key session. See "Root
+cause (2026-07-20)" below — it supersedes the 07-19 hypotheses.)_
 
 ## ✅ Root cause (2026-07-20): our frame model is wrong, and commands need a session
 
