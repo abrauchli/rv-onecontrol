@@ -18,12 +18,21 @@
 use std::collections::BTreeMap;
 
 /// What kind of thing a device id is, for display.
+///
+/// The groups mirror how the official app splits its screens: lights are their
+/// own list, and the plumbing/utility relays (pump, water heaters) sit with the
+/// tanks and battery on the Monitor Panel. A latching relay named "Step Light"
+/// is electrically identical to one named "Water Pump", so the split has to come
+/// from the device's *function*, not its type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    /// Pump, water heaters, tank heater — Monitor Panel relays.
     Switch,
     Tank,
     Battery,
     Light,
+    /// Awning / slide / jack / leveler.
+    Movement,
     Unknown,
 }
 
@@ -99,6 +108,41 @@ impl Default for Registry {
 }
 
 impl Registry {
+    /// A registry with no assumptions, for when the coach can name itself.
+    ///
+    /// Prefer this over [`Registry::default`] whenever enumeration succeeded:
+    /// the defaults are ids observed on **one** reference coach, and node
+    /// addresses differ per coach, so a stale entry that happens to collide
+    /// mislabels a real device rather than merely missing it.
+    pub fn empty() -> Self {
+        Registry { map: BTreeMap::new() }
+    }
+
+    /// Record a device learned from the bus's own identity broadcasts.
+    ///
+    /// This is what makes `status` self-labelling: the same `DEVICE_ID` frames
+    /// that `onecontrol devices` reads carry a `DeviceType`, which gives the
+    /// category outright. Guessing it from the sample shape cannot work —
+    /// an empty tank and an off switch are both the byte `0`.
+    pub fn learn(&mut self, id: u8, label: &str, kind: crate::descriptors::Kind) {
+        use crate::descriptors::Kind as D;
+        let kind = match kind {
+            D::TankSensor => Kind::Tank,
+            D::BatteryMonitor => Kind::Battery,
+            D::DimmableLight | D::RgbLight => Kind::Light,
+            // A latching relay can be either a light or a Monitor Panel utility
+            // — "Step Light" and "Water Pump" are the same device type — so the
+            // function name is the only thing that separates them.
+            D::Switch if is_light_name(label) => Kind::Light,
+            D::Switch => Kind::Switch,
+            D::Movement | D::Leveler => Kind::Movement,
+            // Hvac, Generator, Other: no group of their own; let `resolve`
+            // place them from the sample shape.
+            _ => Kind::Unknown,
+        };
+        self.map.insert(id, (label.to_string(), kind));
+    }
+
     /// Add or override a device's name (and infer kind from the label if it
     /// looks like a tank/battery).
     pub fn name(&mut self, id: u8, label: &str) {
@@ -148,23 +192,44 @@ pub fn render_status(readings: &[Reading]) -> String {
     let mut power = Vec::new();
     let mut lights = Vec::new();
     let mut switches = Vec::new();
+    let mut movement = Vec::new();
+    // Size the label column to the longest name actually present; real coach
+    // names ("Kitchen Under Cabinet Light") overflow any fixed width and run
+    // into the value.
+    let w = readings
+        .iter()
+        .map(|r| r.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(16)
+        + 2;
     for r in readings {
         match (r.kind, r.sample) {
             (Kind::Tank, Sample::Byte(v)) => {
                 let pct = v.min(100);
-                tanks.push(format!("{:<18}{} {:>3}%", r.name, bar(pct), pct));
+                tanks.push(format!("{:<w$}{} {:>3}%", r.name, bar(pct), pct));
             }
-            (Kind::Battery, Sample::Volts(v)) => power.push(format!("{:<18}{v:.1} V", r.name)),
-            (Kind::Battery, Sample::Byte(v)) => power.push(format!("{:<18}{v}", r.name)),
+            (Kind::Battery, Sample::Volts(v)) => power.push(format!("{:<w$}{v:.1} V", r.name)),
+            (Kind::Battery, Sample::Byte(v)) => power.push(format!("{:<w$}{v}", r.name)),
             (_, Sample::Rgb([red, g, b])) => {
-                lights.push(format!("{:<18}#{red:02x}{g:02x}{b:02x}", r.name))
+                lights.push(format!("{:<w$}#{red:02x}{g:02x}{b:02x}", r.name))
             }
-            (_, Sample::Byte(v)) => switches.push(format!(
-                "{:<18}{}",
+            (Kind::Light, Sample::Byte(v)) => lights.push(format!(
+                "{:<w$}{}",
                 r.name,
                 if v != 0 { "ON" } else { "OFF" }
             )),
-            (_, Sample::Volts(v)) => power.push(format!("{:<18}{v:.1} V", r.name)),
+            (Kind::Movement, Sample::Byte(v)) => movement.push(format!(
+                "{:<w$}{}",
+                r.name,
+                if v != 0 { "MOVING" } else { "idle" }
+            )),
+            (_, Sample::Byte(v)) => switches.push(format!(
+                "{:<w$}{}",
+                r.name,
+                if v != 0 { "ON" } else { "OFF" }
+            )),
+            (_, Sample::Volts(v)) => power.push(format!("{:<w$}{v:.1} V", r.name)),
         }
     }
     let mut out = String::new();
@@ -172,7 +237,8 @@ pub fn render_status(readings: &[Reading]) -> String {
         ("Tanks", tanks),
         ("Power", power),
         ("Lights", lights),
-        ("Switches", switches),
+        ("Monitor Panel", switches),
+        ("Movement", movement),
     ] {
         if !rows.is_empty() {
             out.push_str(&format!("\n{title}\n"));
@@ -215,9 +281,22 @@ pub fn bar(pct: u8) -> String {
     s
 }
 
+/// Whether a function name denotes a light. Latching relays drive both lights
+/// and utilities, so the name is the only thing that separates "Step Light"
+/// from "Water Pump".
+fn is_light_name(label: &str) -> bool {
+    label.to_ascii_lowercase().contains("light")
+}
+
 fn infer_kind(label: &str) -> Option<Kind> {
     let l = label.to_ascii_lowercase();
-    if l.contains("tank")
+    // Order matters: "Water Tank Heater" is a heater, not a tank, and
+    // "Awning Light" is a light, not movement.
+    if is_light_name(&l) {
+        Some(Kind::Light)
+    } else if l.contains("pump") || l.contains("heater") || l.contains("fan") {
+        Some(Kind::Switch)
+    } else if l.contains("tank")
         || l.contains("fresh")
         || l.contains("grey")
         || l.contains("gray")
@@ -229,12 +308,14 @@ fn infer_kind(label: &str) -> Option<Kind> {
         Some(Kind::Tank)
     } else if l.contains("batt") || l.contains("volt") {
         Some(Kind::Battery)
-    } else if l.contains("light")
-        || l.contains("pump")
-        || l.contains("heater")
-        || l.contains("switch")
-        || l.contains("fan")
+    } else if l.contains("awning")
+        || l.contains("slide")
+        || l.contains("jack")
+        || l.contains("leveler")
+        || l.contains("h-bridge")
     {
+        Some(Kind::Movement)
+    } else if l.contains("switch") {
         Some(Kind::Switch)
     } else {
         None

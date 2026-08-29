@@ -304,6 +304,48 @@ impl Client {
     }
 }
 
+/// Fold one identity broadcast into an address → device map.
+///
+/// Exposed separately from [`Client::enumerate_devices`] so a caller can
+/// enumerate **and** sample telemetry in a single pass over the stream. That
+/// matters: the gateway dumps a burst of device state right after connect, so a
+/// separate enumeration pass beforehand swallows it and the following snapshot
+/// comes back half empty.
+pub fn absorb_identity(map: &mut std::collections::BTreeMap<u8, DeviceInfo>, f: &session::RxFrame) {
+    // Identity broadcasts carry the real device address as the src; skip the
+    // broadcast address (address-claim frames).
+    if f.src == session::ADDRESS_BROADCAST {
+        return;
+    }
+    let e = map.entry(f.src).or_insert_with(|| DeviceInfo::new(f.src));
+    match f.msg_type {
+        0 if f.data.len() >= 8 => {
+            // NETWORK: [status][protocolVersion][MAC48]
+            e.status = Some(f.data[0]);
+            e.mac = Some([f.data[2], f.data[3], f.data[4], f.data[5], f.data[6], f.data[7]]);
+        }
+        1 if f.data.len() >= 4 => {
+            // CIRCUIT_ID: u32 BE
+            e.circuit_id = Some(u32::from_be_bytes([f.data[0], f.data[1], f.data[2], f.data[3]]));
+        }
+        2 if f.data.len() >= 7 => {
+            // DEVICE_ID: [ProductId u16][prodInst][DeviceType][FunctionName u16][devInst<<4|funcInst][caps?]
+            e.product_id = Some(u16::from_be_bytes([f.data[0], f.data[1]]));
+            e.device_type = Some(f.data[3]);
+            e.function_name = Some(u16::from_be_bytes([f.data[4], f.data[5]]));
+            e.device_instance = f.data[6] >> 4;
+            e.function_instance = f.data[6] & 0x0F;
+        }
+        _ => {}
+    }
+}
+
+/// Keep only the addresses that produced a `DEVICE_ID` (a fully-identified
+/// device), dropping partial records.
+pub fn identified(map: std::collections::BTreeMap<u8, DeviceInfo>) -> Vec<DeviceInfo> {
+    map.into_values().filter(|d| d.device_type.is_some()).collect()
+}
+
 /// One enumerated device, assembled from its 1 Hz identity broadcasts. The
 /// `address` is its current CAN node address (volatile); the stable identity is
 /// `mac` + `device_type` + `device_instance` (the app's unique key).
@@ -342,11 +384,26 @@ impl DeviceInfo {
 
     /// The user-facing name, exactly as the app derives it (or the device-type
     /// name if the FunctionName is unknown/absent).
+    ///
+    /// `FunctionName == 0` is the app's own `UNKNOWN` sentinel and means an
+    /// **unpopulated channel**: an output on a multi-channel module that was
+    /// never assigned a function (a spare tank input, an unwired H-bridge).
+    /// Those still power up and broadcast, so we treat them like an absent name
+    /// and fall back to the device type — real information, where `UNKNOWN`
+    /// reads like a decoding failure. The official app hides them outright.
     pub fn name(&self) -> String {
         match self.function_name {
+            Some(0) | None => {
+                crate::descriptors::device_type_name(self.device_type.unwrap_or(0)).to_string()
+            }
             Some(fnr) => crate::descriptors::friendly_name(fnr, self.function_instance),
-            None => crate::descriptors::device_type_name(self.device_type.unwrap_or(0)).to_string(),
         }
+    }
+
+    /// Whether this device announced a real function, i.e. it is a configured
+    /// channel rather than a spare output. See [`DeviceInfo::name`].
+    pub fn is_configured(&self) -> bool {
+        !matches!(self.function_name, Some(0) | None)
     }
 
     /// The device category, from its `DeviceType`.
@@ -543,35 +600,8 @@ impl Client {
     /// multi-byte fields are big-endian. See `docs/RE-STATUS.md`.
     pub fn enumerate_devices(&mut self, dur: Duration) -> io::Result<Vec<DeviceInfo>> {
         let mut map: std::collections::BTreeMap<u8, DeviceInfo> = std::collections::BTreeMap::new();
-        self.read_frames_for(dur, |f| {
-            // Identity broadcasts carry the real device address as the src; skip
-            // the broadcast address (address-claim frames).
-            if f.src == session::ADDRESS_BROADCAST {
-                return;
-            }
-            let e = map.entry(f.src).or_insert_with(|| DeviceInfo::new(f.src));
-            match f.msg_type {
-                0 if f.data.len() >= 8 => {
-                    // NETWORK: [status][protocolVersion][MAC48]
-                    e.status = Some(f.data[0]);
-                    e.mac = Some([f.data[2], f.data[3], f.data[4], f.data[5], f.data[6], f.data[7]]);
-                }
-                1 if f.data.len() >= 4 => {
-                    // CIRCUIT_ID: u32 BE
-                    e.circuit_id = Some(u32::from_be_bytes([f.data[0], f.data[1], f.data[2], f.data[3]]));
-                }
-                2 if f.data.len() >= 7 => {
-                    // DEVICE_ID: [ProductId u16][prodInst][DeviceType][FunctionName u16][devInst<<4|funcInst][caps?]
-                    e.product_id = Some(u16::from_be_bytes([f.data[0], f.data[1]]));
-                    e.device_type = Some(f.data[3]);
-                    e.function_name = Some(u16::from_be_bytes([f.data[4], f.data[5]]));
-                    e.device_instance = f.data[6] >> 4;
-                    e.function_instance = f.data[6] & 0x0F;
-                }
-                _ => {}
-            }
-        })?;
-        Ok(map.into_values().filter(|d| d.device_type.is_some()).collect())
+        self.read_frames_for(dur, |f| absorb_identity(&mut map, f))?;
+        Ok(identified(map))
     }
 
     /// Send one device `COMMAND` (opcode + data from [`crate::command`]).

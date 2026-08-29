@@ -43,6 +43,9 @@ enum Command {
         /// Label a device id, repeatable: --name 0x46=Fuel
         #[arg(long = "name", value_name = "0xNN=Label")]
         names: Vec<String>,
+        /// Also show unconfigured spare channels (the app hides these).
+        #[arg(long)]
+        all: bool,
     },
     /// List every device id seen, with its latest value (discovery aid).
     List {
@@ -50,6 +53,9 @@ enum Command {
         secs: u64,
         #[arg(long = "name", value_name = "0xNN=Label")]
         names: Vec<String>,
+        /// Also show unconfigured spare channels (the app hides these).
+        #[arg(long)]
+        all: bool,
     },
     /// Set a device: on|off|rainbow|<0-100 brightness>|#RRGGBB color.
     ///
@@ -317,8 +323,8 @@ impl Cli {
                 println!("saved 0x{id:02x} = \"{label}\"  ({})", path.display());
                 Ok(ExitCode::SUCCESS)
             }
-            Command::Status { secs, names } => self.snapshot(*secs, names, false),
-            Command::List { secs, names } => self.snapshot(*secs, names, true),
+            Command::Status { secs, names, all } => self.snapshot(*secs, names, false, *all),
+            Command::List { secs, names, all } => self.snapshot(*secs, names, true, *all),
             Command::Discover { fix } => {
                 match discover_gateway(*fix) {
                     Some(addr) => println!("\nUse it:  onecontrol --addr {addr} status"),
@@ -849,8 +855,59 @@ impl Cli {
         Ok(ExitCode::SUCCESS)
     }
 
-    fn snapshot(&self, secs: u64, names: &[String], list: bool) -> io::Result<ExitCode> {
-        let mut reg = Registry::default();
+    fn snapshot(&self, secs: u64, names: &[String], list: bool, all: bool) -> io::Result<ExitCode> {
+        let addr = self.addr()?;
+        let mut c = Client::connect(&addr)?;
+        if !self.check_generation(&mut c)? {
+            return Ok(ExitCode::FAILURE);
+        }
+
+        // One pass, both jobs. Identity broadcasts (which name and categorise
+        // every device) and telemetry arrive interleaved on the same stream,
+        // and the gateway dumps a burst of state right after connect — so
+        // enumerating in a separate earlier pass would swallow that burst and
+        // leave the snapshot half empty.
+        eprintln!("listening on {addr} for {secs}s…");
+        let mut latest: BTreeMap<u8, Sample> = BTreeMap::new();
+        let mut ident: BTreeMap<u8, rv_onecontrol::client::DeviceInfo> = BTreeMap::new();
+        c.read_payloads_for(Duration::from_secs(secs), |p| {
+            if let Some((id, s)) = status::parse(p) {
+                latest.insert(id, s);
+            }
+            if let Some(f) = rv_onecontrol::session::parse_frame(p) {
+                rv_onecontrol::client::absorb_identity(&mut ident, &f);
+            }
+        })?;
+        let devices = rv_onecontrol::client::identified(ident);
+
+        // Let the coach name itself; only fall back to the reference-capture
+        // defaults if nothing identified itself.
+        let mut reg = if devices.is_empty() {
+            Registry::default()
+        } else {
+            Registry::empty()
+        };
+        // Names are not unique: spare channels all fall back to the same
+        // device-type name ("Tank Sensor" x4), and a module can expose two
+        // functions under one name (the generator's hour meter and its Genie).
+        // Tag anything ambiguous with its address so the rows stay tellable
+        // apart — and tag unconfigured channels always, since a device-type
+        // name isn't really a name.
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        for d in &devices {
+            *seen.entry(d.name()).or_default() += 1;
+        }
+        for d in &devices {
+            let base = d.name();
+            let label = if !d.is_configured() || seen.get(&base).copied().unwrap_or(0) > 1 {
+                format!("{base} (0x{:02x})", d.address)
+            } else {
+                base
+            };
+            reg.learn(d.address, &label, d.kind());
+        }
+
+        // User labels win over what the bus reports.
         for (id, label) in config::load_names() {
             reg.name(id, &label);
         }
@@ -862,26 +919,27 @@ impl Cli {
             }
         }
 
-        let addr = self.addr()?;
-        eprintln!("listening on {addr} for {secs}s…");
-        let mut latest: BTreeMap<u8, Sample> = BTreeMap::new();
-        let mut c = Client::connect(&addr)?;
-        if !self.check_generation(&mut c)? {
-            return Ok(ExitCode::FAILURE);
-        }
-        c.read_payloads_for(Duration::from_secs(secs), |p| {
-            if let Some((id, s)) = status::parse(p) {
-                latest.insert(id, s);
-            }
-        })?;
-
         if latest.is_empty() {
             println!("No device values seen. Is this the coach's MyRV_* network? (try `onecontrol monitor`)");
             return Ok(ExitCode::SUCCESS);
         }
 
+        // Spare, unconfigured channels report like any other device but mean
+        // nothing to a coach owner — a tank input with no sender reads 0 %, an
+        // unwired relay reads OFF. The app hides them; so do we unless asked.
+        let spare: std::collections::BTreeSet<u8> = devices
+            .iter()
+            .filter(|d| !d.is_configured())
+            .map(|d| d.address)
+            .collect();
+        let hidden = if all {
+            0
+        } else {
+            latest.keys().filter(|id| spare.contains(id)).count()
+        };
         let readings: Vec<_> = latest
             .into_iter()
+            .filter(|(id, _)| all || !spare.contains(id))
             .map(|(id, s)| reg.resolve(id, s))
             .collect();
         print!(
@@ -892,6 +950,9 @@ impl Cli {
                 status::render_status(&readings)
             }
         );
+        if hidden > 0 {
+            println!("\n({hidden} unconfigured spare channels hidden — see them with --all)");
+        }
         Ok(ExitCode::SUCCESS)
     }
 }

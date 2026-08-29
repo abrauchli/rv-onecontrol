@@ -47,6 +47,28 @@ That is what `onecontrol devices` reads (the [`descriptors`] tables +
 manual mapping. Addresses can be reassigned between sessions, which is why
 targeting by name/MAC is more robust than a fixed id.
 
+**Names are never transmitted.** A device broadcasts a `CanFunctionName`
+*ordinal*, and the app resolves it against a bundled table — the 460 entries
+transcribed into `descriptors::FUNCTION_NAMES`. Confirmed twice: the reference
+capture found no friendly names on the bus (the app made 36 DNS lookups for
+`oc-api-p01.lci1.com`, never connected, and still displayed names), and a live
+30 s `--raw --subscribe` capture contained no name strings at all. So naming is
+fully offline and needs no per-coach configuration.
+
+**`FunctionName == 0` means an unpopulated channel.** Ordinal 0 is the app's own
+`UNKNOWN` sentinel: an output on a multi-channel module that was never assigned
+a function — a spare tank input, an unwired H-bridge. They still power up and
+broadcast. `DeviceInfo::name` therefore treats 0 like an absent name and falls
+back to the device type (`DeviceInfo::is_configured` distinguishes them); the
+official app hides them outright. Group a coach's devices by MAC and they line
+up as the unused outputs of modules whose other channels are named.
+
+**Telemetry categories come from `DeviceType`, not from the value.** A tank at 0 %
+and an off switch are both the byte `0`, so shape-guessing silently files empty
+tanks under "Switches". `status` seeds its `Registry` from the live enumeration
+(`Registry::learn`) for this reason; the ids in `Registry::default` are from one
+reference coach and are only a last resort when enumeration returns nothing.
+
 ## What's implemented
 
 | Capability | Notes |

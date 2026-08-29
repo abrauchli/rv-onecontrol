@@ -96,25 +96,51 @@ onecontrol status
 ```
 ```
 Tanks
-  Grey tank         [##########] 100%
-  Fuel              [##........]  22%
-  Fresh tank        [..........]   0%
+  Fuel Tank              [..........]   0%
+  Black Tank 2           [#######...]  66%
+  Fresh Tank             [##########] 100%
+  Grey Tank              [##########] 100%
 
 Power
-  Battery           13.2 V
+  Generator (0x7c)       12.9 V
 
-Switches
-  Water pump        OFF
-  Water heater      ON
+Lights
+  Awning Light           OFF
+  Accent Light           #7a7a7a
+  Step Light             OFF
+
+Monitor Panel
+  Water Tank Heater      OFF
+  Electric Water Heater  OFF
+  Water Pump             ON
+
+Movement
+  Bed Slide              idle
+  Main Slide             idle
+
+(8 unconfigured spare channels hidden — see them with --all)
 ```
 
-Tank and battery labels vary by coach. If a reading shows up unlabeled or in the
-wrong group, name it once and it sticks (saved to
-`~/.config/onecontrol/names.conf`):
+**Names come from your coach, not from you.** Every device broadcasts its own
+identity, so `status` labels and groups itself — no setup, no cloud, no account.
+The sections mirror the app's own screens (lights separate from the Monitor
+Panel's pump and heaters).
+
+Three things you may see:
+
+- **Hidden spare channels.** Multi-channel modules expose outputs your coach
+  never wired up — a tank input with no sender, an unused relay. They still
+  report (as `0%` or `OFF`) and would be pure noise, so they're hidden like the
+  app does. `--all` shows them, useful if you ever wire something new.
+- **An address after a name**, like `Generator (0x7c)`, whenever two devices
+  share a name.
+- **A name you'd rather change.** Override it once and it sticks (saved to
+  `~/.config/onecontrol/names.conf`); your label always wins over the bus:
 
 ```sh
 onecontrol list                       # every reading with its raw value
-onecontrol name 0x79 Fuel             # give one a permanent label
+onecontrol status --all               # include spare channels
+onecontrol name 0x7c Battery          # e.g. if your battery volts read as "Generator"
 ```
 
 ### Turn things on and off
