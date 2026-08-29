@@ -184,6 +184,26 @@ onecontrol discover --fix     # adds an on-link route (asks for sudo), re-probes
 
 This needs NetworkManager (`nmcli` / `ip`), i.e. a typical Linux desktop.
 
+**You want to stay on Starlink (or another router) instead of joining `MyRV_*`.**
+If your coach router is wired behind a second router, you can keep your laptop on
+that network — internet and all — and still reach the coach. It takes a routing
+change on both machines, scripted here:
+
+```sh
+./scripts/rv-lan-access.sh up             # apply; re-run after a coach-router reboot
+./scripts/rv-lan-access.sh install-hook   # survive WiFi reconnects
+./scripts/rv-lan-access.sh status         # check both halves
+./scripts/rv-lan-access.sh down           # revert
+```
+
+Expect to edit the addresses at the top of the script (or
+`~/.config/onecontrol/lan-access.conf`) — it was worked out against one specific
+coach router. **[docs/NETWORKING.md](docs/NETWORKING.md)** explains why the
+obvious fixes don't work, what to change, and how to diagnose your own setup.
+Read it before running the script: it touches your coach router's LAN settings,
+and it can also explain why the phone app stops working when the other router is
+powered on.
+
 ## Use as a library
 
 The crate is usable from Rust directly (`Client::connect`, `set_state`, …). See
@@ -195,6 +215,10 @@ the API docs on [docs.rs](https://docs.rs/rv-onecontrol) and
 How the protocol works, the transport, what's confirmed versus inferred, and how
 to extend it (more devices, or the MyRvLink generation) live in
 **[docs/TECHNICAL.md](docs/TECHNICAL.md)**.
+
+Reaching the gateway from a different network — the `192.168.1.1` collision, and
+the routing that resolves it — is in
+**[docs/NETWORKING.md](docs/NETWORKING.md)**.
 
 ## Prior art
 

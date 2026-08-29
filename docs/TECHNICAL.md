@@ -10,6 +10,9 @@ live alongside this file:
   app revealed (IDS-CAN / MyRvLink, the device model).
 - [`RE-STATUS.md`](RE-STATUS.md) — the living handoff: what's confirmed, what's
   open, and next steps. **Start here** when picking the work back up.
+- [`NETWORKING.md`](NETWORKING.md) — reaching the gateway without joining
+  `MyRV_*`: the `192.168.1.1` collision when the coach router sits behind another
+  router, and the routing that resolves it.
 
 ## Transport
 
