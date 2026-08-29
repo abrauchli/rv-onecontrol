@@ -30,7 +30,10 @@ pub enum Kind {
     Switch,
     Tank,
     Battery,
+    /// Dimmable light, or a relay whose function name says "light".
     Light,
+    /// Colour-capable fixture; its bytes are a real RGB triple.
+    RgbLight,
     /// Awning / slide / jack / leveler.
     Movement,
     Unknown,
@@ -43,8 +46,15 @@ pub enum Sample {
     Byte(u8),
     /// Volts from an `05 03 <id> …` analog report.
     Volts(f32),
-    /// RGB color from an `08 03 <id> <mode> <r> <g> <b>` report.
-    Rgb([u8; 3]),
+    /// Light state from an `08 03 <id> <mode> <a> <b> <c>` report.
+    ///
+    /// `mode` 0 means off — which is the only way an off light is visible at
+    /// all, since its record is otherwise all zeros. What `a b c` mean depends
+    /// on the fixture: an RGB light sends a real colour, a dimmable sends its
+    /// level duplicated as `<level> 00 <level>`. Only the device's
+    /// [`crate::descriptors::Kind`] can tell them apart, so keep the bytes raw
+    /// here and interpret at render time.
+    Light { on: bool, v: [u8; 3] },
 }
 
 /// Parse a decoded IDS-CAN payload into `(device_id, sample)`, if recognized.
@@ -56,13 +66,20 @@ pub fn parse(payload: &[u8]) -> Option<(u8, Sample)> {
         let raw = u16::from_be_bytes([payload[4], payload[5]]);
         return Some((payload[2], Sample::Volts(raw as f32 / 256.0)));
     }
-    // RGB light: 08 03 <id> <mode> <r> <g> <b>. Require ≥2 non-zero color bytes
-    // so single-value 08 03 records (padded with zeros) aren't misread as color.
+    // Light state: 08 03 <id> <mode> <a> <b> <c>. The mode byte carries on/off,
+    // so an off light (all-zero payload) is reported rather than dropped — the
+    // earlier "≥2 non-zero colour bytes" test made every off light invisible,
+    // and also rejected a legitimately single-channel colour like pure blue.
+    // Other device types emit 8-byte records too, so rendering ignores this
+    // sample unless the device is actually a light.
     if payload.len() >= 7 && payload[0] == 0x08 && payload[1] == 0x03 {
-        let rgb = [payload[4], payload[5], payload[6]];
-        if rgb.iter().filter(|&&c| c != 0).count() >= 2 {
-            return Some((payload[2], Sample::Rgb(rgb)));
-        }
+        return Some((
+            payload[2],
+            Sample::Light {
+                on: payload[3] != 0,
+                v: [payload[4], payload[5], payload[6]],
+            },
+        ));
     }
     None
 }
@@ -129,7 +146,8 @@ impl Registry {
         let kind = match kind {
             D::TankSensor => Kind::Tank,
             D::BatteryMonitor => Kind::Battery,
-            D::DimmableLight | D::RgbLight => Kind::Light,
+            D::RgbLight => Kind::RgbLight,
+            D::DimmableLight => Kind::Light,
             // A latching relay can be either a light or a Monitor Panel utility
             // — "Step Light" and "Water Pump" are the same device type — so the
             // function name is the only thing that separates them.
@@ -173,7 +191,7 @@ impl Registry {
                 Sample::Byte(v) if v <= 1 => Kind::Switch,
                 Sample::Byte(_) => Kind::Tank,
                 Sample::Volts(_) => Kind::Battery,
-                Sample::Rgb(_) => Kind::Light,
+                Sample::Light { .. } => Kind::Light,
             };
         }
         Reading {
@@ -211,9 +229,21 @@ pub fn render_status(readings: &[Reading]) -> String {
             }
             (Kind::Battery, Sample::Volts(v)) => power.push(format!("{:<w$}{v:.1} V", r.name)),
             (Kind::Battery, Sample::Byte(v)) => power.push(format!("{:<w$}{v}", r.name)),
-            (_, Sample::Rgb([red, g, b])) => {
-                lights.push(format!("{:<w$}#{red:02x}{g:02x}{b:02x}", r.name))
-            }
+            // A colour fixture shows its colour; a dimmable's bytes are a
+            // repeated level, so show a percentage instead of a fake colour.
+            (Kind::RgbLight, Sample::Light { on, v }) => lights.push(if on {
+                format!("{:<w$}#{:02x}{:02x}{:02x}", r.name, v[0], v[1], v[2])
+            } else {
+                format!("{:<w$}OFF", r.name)
+            }),
+            (Kind::Light, Sample::Light { on, v }) => lights.push(if on {
+                format!("{:<w$}{:>3}%", r.name, pct_of_255(v[0]))
+            } else {
+                format!("{:<w$}OFF", r.name)
+            }),
+            // Non-light devices also emit 8-byte records; they mean something
+            // else entirely, so don't invent a reading for them.
+            (_, Sample::Light { .. }) => {}
             (Kind::Light, Sample::Byte(v)) => lights.push(format!(
                 "{:<w$}{}",
                 r.name,
@@ -257,7 +287,11 @@ pub fn render_list(readings: &[Reading]) -> String {
         let val = match r.sample {
             Sample::Byte(v) => format!("0x{v:02x} ({v})"),
             Sample::Volts(v) => format!("{v:.2} V"),
-            Sample::Rgb([red, g, b]) => format!("#{red:02x}{g:02x}{b:02x}"),
+            Sample::Light { on, v } => format!(
+                "{} {:02x}{:02x}{:02x}",
+                if on { "on" } else { "off" },
+                v[0], v[1], v[2]
+            ),
         };
         out.push_str(&format!(
             "0x{:02x}   {:<10}{:<18}{}\n",
@@ -279,6 +313,14 @@ pub fn bar(pct: u8) -> String {
     }
     s.push(']');
     s
+}
+
+/// A dimmable's level byte as a percentage.
+///
+/// The level is 0–255, not 0–100: a lit fixture was observed at `0x87` (135),
+/// which cannot be a percentage.
+fn pct_of_255(v: u8) -> u8 {
+    ((v as u16 * 100 + 127) / 255) as u8
 }
 
 /// Whether a function name denotes a light. Latching relays drive both lights
@@ -370,14 +412,63 @@ mod tests {
         // 08 03 a6 01 c8 82 d2 … -> the purple accent light (0xa6).
         assert_eq!(
             parse(&unhex("0803a601c882d200000000")),
-            Some((0xa6, Sample::Rgb([0xc8, 0x82, 0xd2])))
+            Some((
+                0xa6,
+                Sample::Light {
+                    on: true,
+                    v: [0xc8, 0x82, 0xd2]
+                }
+            ))
         );
-        // A single-value 08 03 record (one non-zero, padded) is NOT read as color.
-        assert_eq!(parse(&unhex("08034f0023000000000000")), None);
-        let mut reg = Registry::default();
-        reg.name(0xa6, "Accent light");
-        let out = render_status(&[reg.resolve(0xa6, Sample::Rgb([0xc8, 0x82, 0xd2]))]);
+        let mut reg = Registry::empty();
+        reg.learn(0xa6, "Accent light", crate::descriptors::Kind::RgbLight);
+        let out = render_status(&[reg.resolve(
+            0xa6,
+            Sample::Light {
+                on: true,
+                v: [0xc8, 0x82, 0xd2],
+            },
+        )]);
         assert!(out.contains("Lights") && out.contains("#c882d2"), "{out}");
+    }
+
+    #[test]
+    fn an_off_light_is_reported_not_dropped() {
+        // An off fixture's record is all zeros. It used to parse as None, which
+        // is why every off light vanished from `status` entirely.
+        assert_eq!(
+            parse(&unhex("080303000000000000000000")),
+            Some((
+                0x03,
+                Sample::Light {
+                    on: false,
+                    v: [0, 0, 0]
+                }
+            ))
+        );
+        let mut reg = Registry::empty();
+        reg.learn(0x03, "Hutch Light", crate::descriptors::Kind::DimmableLight);
+        let out = render_status(&[reg.resolve(
+            0x03,
+            Sample::Light {
+                on: false,
+                v: [0, 0, 0],
+            },
+        )]);
+        assert!(out.contains("Hutch Light") && out.contains("OFF"), "{out}");
+    }
+
+    #[test]
+    fn a_dimmable_reports_a_level_not_a_colour() {
+        // Live from the coach: hutch light on at 0x23, sent as <level> 00 <level>.
+        // Read as RGB that renders "#230023" — a colour the fixture cannot show.
+        let (id, s) = parse(&unhex("0803030123002300000000")).unwrap();
+        assert_eq!(id, 0x03);
+        let mut reg = Registry::empty();
+        reg.learn(0x03, "Hutch Light", crate::descriptors::Kind::DimmableLight);
+        let out = render_status(&[reg.resolve(id, s)]);
+        assert!(!out.contains('#'), "dimmable rendered as a colour: {out}");
+        assert!(out.contains("14%"), "{out}"); // 0x23 = 35/255
     }
 
     #[test]

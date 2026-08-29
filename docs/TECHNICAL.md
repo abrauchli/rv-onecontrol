@@ -63,6 +63,16 @@ back to the device type (`DeviceInfo::is_configured` distinguishes them); the
 official app hides them outright. Group a coach's devices by MAC and they line
 up as the unused outputs of modules whose other channels are named.
 
+**Light state is `08 03 <id> <mode> <a> <b> <c>`.** `mode` is on/off; an off
+fixture sends an otherwise all-zero record, so on/off has to be read from that
+byte — testing for non-zero colour bytes instead makes every off light vanish
+from `status` and also rejects a legitimately single-channel colour like pure
+blue. What `a b c` mean depends on the fixture, and only `DeviceType` says
+which: an RGB light sends a real triple (`01 7a 7a 7a` = grey), while a
+**dimmable repeats its level** as `<level> 00 <level>` (`01 87 00 87`) — read as
+colour that renders a magenta the fixture cannot produce. The level is 0–255,
+not 0–100 (a lit fixture was observed at `0x87` = 135).
+
 **Telemetry categories come from `DeviceType`, not from the value.** A tank at 0 %
 and an off switch are both the byte `0`, so shape-guessing silently files empty
 tanks under "Switches". `status` seeds its `Registry` from the live enumeration

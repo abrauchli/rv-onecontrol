@@ -165,8 +165,11 @@ impl Client {
             {
                 *counts.entry(p[2]).or_default() += 1;
             }
-            if let Some((id, crate::status::Sample::Rgb(rgb))) = crate::status::parse(p) {
-                colors.insert(id, rgb);
+            // Only a lit fixture has a colour worth remembering; the mode byte
+            // says so directly now, instead of inferring it from non-zero bytes.
+            if let Some((id, crate::status::Sample::Light { on: true, v })) = crate::status::parse(p)
+            {
+                colors.insert(id, v);
             }
         })?;
         let bus = counts

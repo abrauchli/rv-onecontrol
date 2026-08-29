@@ -16,7 +16,13 @@ fn main() {
         reg.resolve(0x60, Sample::Byte(100)),
         reg.resolve(0x46, Sample::Byte(22)),
         reg.resolve(0x7c, Sample::Volts(13.2)),
-        reg.resolve(0xa6, Sample::Rgb([0xc8, 0x82, 0xd2])),
+        reg.resolve(
+            0xa6,
+            Sample::Light {
+                on: true,
+                v: [0xc8, 0x82, 0xd2],
+            },
+        ),
         reg.resolve(0xd4, Sample::Byte(0)),
         reg.resolve(0x4d, Sample::Byte(1)),
         reg.resolve(0x67, Sample::Byte(0)),

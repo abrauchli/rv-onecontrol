@@ -105,9 +105,10 @@ Power
   Generator (0x7c)       12.9 V
 
 Lights
-  Awning Light           OFF
-  Accent Light           #7a7a7a
-  Step Light             OFF
+  Hutch Light             14%
+  Accent Light        #7a7a7a
+  Kitchen Ceiling Light   OFF
+  Awning Light            OFF
 
 Monitor Panel
   Water Tank Heater      OFF
