@@ -2,7 +2,7 @@
 name = "rv-onecontrol"
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.89"
 authors = ["Andreas Brauchli <andy@bitcreed.us>"]
 description = "Reverse-engineered client for the Lippert OneControl / MyRV WiFi gateway (TCP port 6969)"
 license = "MIT OR Apache-2.0"
