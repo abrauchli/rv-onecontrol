@@ -93,10 +93,18 @@ pub struct Reading {
     pub sample: Sample,
 }
 
-/// Device id → (name, kind). Seeded with ids identified in the reference
+/// Device id → name and kind. Seeded with ids identified in the reference
 /// capture; extend it for your coach with [`Registry::name`].
 pub struct Registry {
-    map: BTreeMap<u8, (String, Kind)>,
+    map: BTreeMap<u8, Entry>,
+}
+
+#[derive(Clone)]
+struct Entry {
+    name: String,
+    kind: Kind,
+    /// The device told its type itself, so nothing needs to be guessed.
+    identified: bool,
 }
 
 impl Default for Registry {
@@ -112,13 +120,14 @@ impl Default for Registry {
             (0x27, "Tank (0x27)", Kind::Tank),
             (0x60, "Tank (0x60)", Kind::Tank),
             (0x7c, "Battery", Kind::Battery),
-            (0xa6, "Accent light", Kind::Light),
+            (0xa6, "Accent light", Kind::RgbLight),
             (0x9c, "Leveler", Kind::Unknown),
             (0xe1, "Leveler tilt", Kind::Unknown),
             (0xf4, "Awning", Kind::Unknown),
             (0xe9, "Side awning", Kind::Unknown),
         ] {
-            map.insert(id, (name.to_string(), kind));
+            let name = name.to_string();
+            map.insert(id, Entry { name, kind, identified: false });
         }
         Registry { map }
     }
@@ -154,39 +163,53 @@ impl Registry {
             D::Switch if is_light_name(label) => Kind::Light,
             D::Switch => Kind::Switch,
             D::Movement | D::Leveler => Kind::Movement,
-            // Hvac, Generator, Other: no group of their own; let `resolve`
-            // place them from the sample shape.
+            // Hvac, Generator, Other: no group of their own. `resolve` doesn't
+            // guess one either, since these are known not to be a light or tank.
             _ => Kind::Unknown,
         };
-        self.map.insert(id, (label.to_string(), kind));
+        let name = label.to_string();
+        self.map.insert(id, Entry { name, kind, identified: true });
     }
 
-    /// Add or override a device's name (and infer kind from the label if it
-    /// looks like a tank/battery).
+    /// Add or override a device's name. The label also decides the kind (if it
+    /// looks like a tank, a battery, …), but only as far as the device didn't
+    /// tell its type itself; see [`Registry::learn`].
     pub fn name(&mut self, id: u8, label: &str) {
-        let kind = self.map.get(&id).map(|(_, k)| *k).unwrap_or(Kind::Unknown);
-        let kind = infer_kind(label).unwrap_or(kind);
-        self.map.insert(id, (label.to_string(), kind));
-    }
-
-    /// Whether this id is a known RGB/colorable light (drives on/off/brightness
-    /// via color commands rather than a switch command).
-    pub fn is_light(&self, id: u8) -> bool {
-        self.map.get(&id).map(|(_, k)| *k) == Some(Kind::Light)
-    }
-
-    fn lookup(&self, id: u8) -> (String, Kind) {
-        self.map
+        let (known, identified) = self
+            .map
             .get(&id)
-            .cloned()
-            .unwrap_or_else(|| (format!("device 0x{id:02x}"), Kind::Unknown))
+            .map_or((Kind::Unknown, false), |e| (e.kind, e.identified));
+        let kind = match (known, infer_kind(label)) {
+            (Kind::RgbLight, Some(Kind::Light)) => Kind::RgbLight,
+            // A relay is a light or a utility by its name only.
+            (Kind::Switch, Some(Kind::Light)) => Kind::Light,
+            (Kind::Unknown, Some(guess)) => guess,
+            (_, Some(guess)) if !identified => guess,
+            _ => known,
+        };
+        let name = label.to_string();
+        self.map.insert(id, Entry { name, kind, identified });
+    }
+
+    /// Whether this id is a known light, of any type.
+    pub fn is_light(&self, id: u8) -> bool {
+        matches!(self.map.get(&id).map(|e| e.kind), Some(Kind::Light | Kind::RgbLight))
+    }
+
+    fn lookup(&self, id: u8) -> Entry {
+        self.map.get(&id).cloned().unwrap_or_else(|| Entry {
+            name: format!("device 0x{id:02x}"),
+            kind: Kind::Unknown,
+            identified: false,
+        })
     }
 
     /// Resolve a raw sample into a named [`Reading`].
     pub fn resolve(&self, id: u8, sample: Sample) -> Reading {
-        let (name, mut kind) = self.lookup(id);
-        // Unknown devices: guess a kind from the sample shape.
-        if kind == Kind::Unknown {
+        let Entry { name, mut kind, identified } = self.lookup(id);
+        // Devices that never identified themselves: guess a kind from the
+        // sample shape.
+        if kind == Kind::Unknown && !identified {
             kind = match sample {
                 Sample::Byte(v) if v <= 1 => Kind::Switch,
                 Sample::Byte(_) => Kind::Tank,
@@ -203,6 +226,14 @@ impl Registry {
     }
 }
 
+/// The width of the name column: that of the longest name actually present. Real
+/// coach names ("Kitchen Under Cabinet Light") overflow any fixed width and run
+/// into the value.
+fn name_width(readings: &[Reading]) -> usize {
+    let longest = readings.iter().map(|r| r.name.chars().count()).max();
+    longest.unwrap_or(0).max(16) + 2
+}
+
 /// Render readings as a grouped, human-friendly snapshot (Tanks / Power /
 /// Switches).
 pub fn render_status(readings: &[Reading]) -> String {
@@ -211,16 +242,7 @@ pub fn render_status(readings: &[Reading]) -> String {
     let mut lights = Vec::new();
     let mut switches = Vec::new();
     let mut movement = Vec::new();
-    // Size the label column to the longest name actually present; real coach
-    // names ("Kitchen Under Cabinet Light") overflow any fixed width and run
-    // into the value.
-    let w = readings
-        .iter()
-        .map(|r| r.name.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max(16)
-        + 2;
+    let w = name_width(readings);
     for r in readings {
         match (r.kind, r.sample) {
             (Kind::Tank, Sample::Byte(v)) => {
@@ -282,7 +304,8 @@ pub fn render_status(readings: &[Reading]) -> String {
 
 /// Render readings as a compact id/kind/name/value table (discovery aid).
 pub fn render_list(readings: &[Reading]) -> String {
-    let mut out = format!("{:<7}{:<10}{:<18}value\n", "id", "kind", "name");
+    let w = name_width(readings);
+    let mut out = format!("{:<7}{:<10}{:<w$}value\n", "id", "kind", "name");
     for r in readings {
         let val = match r.sample {
             Sample::Byte(v) => format!("0x{v:02x} ({v})"),
@@ -294,7 +317,7 @@ pub fn render_list(readings: &[Reading]) -> String {
             ),
         };
         out.push_str(&format!(
-            "0x{:02x}   {:<10}{:<18}{}\n",
+            "0x{:02x}   {:<10}{:<w$}{}\n",
             r.id,
             format!("{:?}", r.kind).to_lowercase(),
             r.name,
@@ -332,11 +355,17 @@ fn is_light_name(label: &str) -> bool {
 
 fn infer_kind(label: &str) -> Option<Kind> {
     let l = label.to_ascii_lowercase();
+    // Short words also occur inside others ("Help", "Infant"), so match them
+    // whole, but for a number ("LP1").
+    let word = |w: &str| {
+        l.split(|c: char| !c.is_ascii_alphabetic())
+            .any(|part| part == w)
+    };
     // Order matters: "Water Tank Heater" is a heater, not a tank, and
     // "Awning Light" is a light, not movement.
     if is_light_name(&l) {
         Some(Kind::Light)
-    } else if l.contains("pump") || l.contains("heater") || l.contains("fan") {
+    } else if l.contains("pump") || l.contains("heater") || word("fan") || word("fans") {
         Some(Kind::Switch)
     } else if l.contains("tank")
         || l.contains("fresh")
@@ -345,7 +374,7 @@ fn infer_kind(label: &str) -> Option<Kind> {
         || l.contains("black")
         || l.contains("fuel")
         || l.contains("waste")
-        || l.contains("lp")
+        || word("lp")
     {
         Some(Kind::Tank)
     } else if l.contains("batt") || l.contains("volt") {
@@ -469,6 +498,66 @@ mod tests {
         let out = render_status(&[reg.resolve(id, s)]);
         assert!(!out.contains('#'), "dimmable rendered as a colour: {out}");
         assert!(out.contains("14%"), "{out}"); // 0x23 = 35/255
+    }
+
+    #[test]
+    fn a_label_does_not_override_the_type_a_device_told() {
+        use crate::descriptors::Kind as D;
+        let mut reg = Registry::empty();
+        reg.learn(0xa6, "RGB Light", D::RgbLight);
+        reg.name(0xa6, "Accent light");
+        let purple = Sample::Light { on: true, v: [0xc8, 0x82, 0xd2] };
+        let out = render_status(&[reg.resolve(0xa6, purple)]);
+        assert!(out.contains("#c882d2"), "{out}");
+        assert!(reg.is_light(0xa6));
+
+        reg.learn(0xd4, "Water Pump", D::Switch);
+        reg.name(0xd4, "Fresh water");
+        assert_eq!(reg.resolve(0xd4, Sample::Byte(0)).kind, Kind::Switch);
+        // A relay's name is all that tells a light from a utility.
+        reg.name(0xd4, "Reading light");
+        assert_eq!(reg.resolve(0xd4, Sample::Byte(0)).kind, Kind::Light);
+        // README: `name 0x7c Battery`, for a generator that reports volts.
+        reg.learn(0x7c, "Generator", D::Generator);
+        reg.name(0x7c, "Battery");
+        assert_eq!(reg.resolve(0x7c, Sample::Volts(12.9)).kind, Kind::Battery);
+    }
+
+    #[test]
+    fn the_seeded_accent_light_shows_its_color() {
+        let mut reg = Registry::default();
+        reg.name(0xa6, "Accent light");
+        let purple = Sample::Light { on: true, v: [0xc8, 0x82, 0xd2] };
+        assert!(render_status(&[reg.resolve(0xa6, purple)]).contains("#c882d2"));
+    }
+
+    #[test]
+    fn a_device_of_another_type_is_not_guessed_to_be_a_light_or_tank() {
+        let mut reg = Registry::empty();
+        reg.learn(0x50, "Climate Zone", crate::descriptors::Kind::Hvac);
+        let light = Sample::Light { on: true, v: [200, 0, 200] };
+        assert_eq!(render_status(&[reg.resolve(0x50, light)]), "");
+        let out = render_status(&[reg.resolve(0x50, Sample::Byte(5))]);
+        assert!(!out.contains("Tanks"), "{out}");
+        let out = render_status(&[reg.resolve(0x50, Sample::Volts(12.9))]);
+        assert!(out.contains("Power") && out.contains("12.9 V"), "{out}");
+    }
+
+    #[test]
+    fn short_words_are_matched_whole() {
+        assert_eq!(infer_kind("LP1"), Some(Kind::Tank));
+        assert_eq!(infer_kind("Bath Fan"), Some(Kind::Switch));
+        assert_eq!(infer_kind("Help"), None);
+        assert_eq!(infer_kind("Infant room"), None);
+    }
+
+    #[test]
+    fn long_names_do_not_run_into_the_value() {
+        let mut reg = Registry::empty();
+        let name = "Kitchen Under Cabinet Light";
+        reg.learn(1, name, crate::descriptors::Kind::Switch);
+        let out = render_list(&[reg.resolve(1, Sample::Byte(1))]);
+        assert!(out.contains(&format!("{name}  0x01 (1)")), "{out}");
     }
 
     #[test]
