@@ -45,7 +45,9 @@
 #   rv-lan-access.sh laptop         # laptop routes only (what the hook calls)
 #   rv-lan-access.sh down           # revert the laptop half, close the ipfw hole
 #   rv-lan-access.sh status         # show routes and probe reachability
-#   rv-lan-access.sh install-hook   # re-apply laptop half on every reconnect
+#   rv-lan-access.sh install-hook   # re-apply laptop half on every reconnect;
+#                                   # run it again after changing this script or
+#                                   # the settings, the hook uses root-owned copies
 #   rv-lan-access.sh uninstall-hook
 #
 # Settings come from the environment or ~/.config/onecontrol/lan-access.conf.
@@ -66,12 +68,13 @@ WIFI="${WIFI:-wlo1}"
 SSID="${SSID:-OrbitalSync}"            # upstream network the hook fires on
 METRIC="${METRIC:-600}"
 HOOK=/etc/NetworkManager/dispatcher.d/90-rv-onecontrol
+HOOK_SCRIPT=/usr/local/lib/rv-onecontrol/rv-lan-access.sh # root's copy of this script
 
 die() { echo "rv-lan-access: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
 
 # Run this as your normal user, not under sudo: it escalates only the commands
-# that need it, and `install-hook` records paths relative to the invoking user.
+# that need it, and it reads your own settings file.
 SUDO=sudo
 [ "$(id -u)" = 0 ] && SUDO=""
 # If sudo needs a password, prefer a graphical askpass helper when the caller
@@ -135,19 +138,42 @@ router_up() {
 
 # --- laptop ------------------------------------------------------------------
 
+# Is the upstream router really $GW? If it isn't, a default route via $GW leads
+# nowhere, and `onlink` makes the kernel accept it without complaint. Ask
+# NetworkManager rather than the kernel, whose default route may be missing.
+gateway_matches() {
+  local lease
+  lease=$(nmcli -g IP4.GATEWAY dev show "$WIFI" 2>/dev/null | head -n1)
+  [ "$lease" = "$GW" ] && return 0
+  echo "rv-lan-access: the gateway of $WIFI is '${lease:-unknown}', not GW=$GW" >&2
+  return 1
+}
+
+# set_default <source address> [extra route flags]: replace the default route on
+# $WIFI, or put the old one back.
+set_default() {
+  local src="$1" old; shift
+  old=$(ip route show default dev "$WIFI" | head -n1)
+  $SUDO ip route flush default dev "$WIFI"
+  $SUDO ip route add default via "$GW" dev "$WIFI" "$@" proto dhcp \
+        src "$src" metric "$METRIC" && return 0
+  # shellcheck disable=SC2086 # a route is a list of words
+  [ -n "$old" ] && $SUDO ip route add $old dev "$WIFI"
+  return 1
+}
+
 laptop_up() {
   local src
   src=$(ip -o -4 addr show dev "$WIFI" 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
   [ -n "$src" ] || die "no IPv4 address on $WIFI"
+  gateway_matches || die "routes left alone; the trick only works while the upstream router is $GW"
 
   # Flush first. NetworkManager re-adds a plain (non-onlink) default on every
   # DHCP renew, and a duplicate is actively harmful: if the kernel picks the
   # plain one it resolves $GW through our own /32 and hairpins all internet
   # traffic through the coach router.
   say "laptop: onlink default via $GW, and $GW/32 via $ROUTER"
-  $SUDO ip route flush default dev "$WIFI"
-  $SUDO ip route add default via "$GW" dev "$WIFI" onlink proto dhcp \
-        src "$src" metric "$METRIC" || die "could not set the onlink default route"
+  set_default "$src" onlink || die "could not set the onlink default route"
   $SUDO ip route replace "$GW/32" via "$ROUTER" dev "$WIFI" metric 100 \
         || die "could not set the host route"
 }
@@ -158,46 +184,66 @@ laptop_down() {
   say "laptop: restore normal routing"
   $SUDO ip route del "$GW/32" 2>/dev/null
   if [ -n "$src" ]; then
-    $SUDO ip route flush default dev "$WIFI"
-    $SUDO ip route add default via "$GW" dev "$WIFI" proto dhcp \
-          src "$src" metric "$METRIC"
+    if gateway_matches; then
+      set_default "$src" || echo "rv-lan-access: could not restore the default route" >&2
+    else
+      say "laptop: default route left alone"
+    fi
   fi
 }
 
 # --- NetworkManager hook -----------------------------------------------------
 
-install_hook() {
-  local self; self=$(readlink -f "$0")
-  # If invoked under sudo, $HOME is root's; bake the *invoking* user's config
-  # path so a later `lan-access.conf` is still honoured.
-  local conf_path="$CONF" home
-  if [ -n "${SUDO_USER:-}" ]; then
-    home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
-    [ -n "$home" ] && conf_path="$home/.config/onecontrol/lan-access.conf"
-  fi
-  $SUDO tee "$HOOK" >/dev/null <<EOF
-#!/bin/sh
+# Print the hook. NetworkManager runs it as root, so nothing in it may lead to a
+# file that a user can write: it calls root's copy of this script, with the
+# settings baked in and CONF pointing nowhere.
+hook_text() {
+  local q_wifi q_ssid
+  q_wifi=$(printf %q "$WIFI"); q_ssid=$(printf %q "$SSID")
+  cat <<EOF
+#!/bin/bash
 # Installed by rv-lan-access.sh. Re-applies the laptop-side routes that let
 # onecontrol reach the OneControl gateway, because NetworkManager replaces the
 # default route on every reconnect and DHCP renew. Scoped to one SSID so it
 # cannot affect any other network.
-[ "\$1" = "$WIFI" ] || exit 0
-[ "\$CONNECTION_ID" = "$SSID" ] || exit 0
+[ "\$1" = $q_wifi ] || exit 0
+[ "\${CONNECTION_ID:-}" = $q_ssid ] || exit 0
 case "\$2" in
   up|dhcp4-change) ;;
   *) exit 0 ;;
 esac
-# NetworkManager runs this as root, where \$HOME would point at /root and the
-# config file would be missed; name it explicitly.
-CONF="$conf_path" exec "$self" laptop
+export CONF=/dev/null
+export ROUTER=$ROUTER GW=$GW METRIC=$METRIC WIFI=$q_wifi SSID=$q_ssid
+exec $HOOK_SCRIPT laptop
 EOF
-  $SUDO chmod 755 "$HOOK"
-  $SUDO chown root:root "$HOOK"
+}
+
+# The settings end up in a script that root runs.
+check_settings() {
+  local ipv4='^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
+  [[ "$ROUTER" =~ $ipv4 ]] || die "ROUTER is not an IPv4 address: $ROUTER"
+  [[ "$GW" =~ $ipv4 ]] || die "GW is not an IPv4 address: $GW"
+  [[ "$METRIC" =~ ^[0-9]+$ ]] || die "METRIC is not a number: $METRIC"
+  [[ "$WIFI" =~ ^[A-Za-z0-9._-]+$ ]] || die "WIFI is not an interface name: $WIFI"
+}
+
+install_hook() {
+  # Under sudo, $HOME is root's and your settings would be missed.
+  [ -z "${SUDO_USER:-}" ] || die "run install-hook as yourself, without sudo"
+  check_settings
+  $SUDO install -D -o root -g root -m 755 "$(readlink -f "$0")" "$HOOK_SCRIPT" \
+    || die "could not install $HOOK_SCRIPT"
+  hook_text | $SUDO tee "$HOOK" >/dev/null || die "could not write $HOOK"
+  $SUDO chown root:root "$HOOK" || die "could not make root the owner of $HOOK"
+  $SUDO chmod 755 "$HOOK" || die "could not make $HOOK executable"
   say "installed $HOOK (fires on '$SSID' over $WIFI)"
+  say "it uses copies of this script and of the settings; run install-hook again after changing them"
 }
 
 uninstall_hook() {
-  $SUDO rm -f "$HOOK" && say "removed $HOOK"
+  $SUDO rm -f "$HOOK" "$HOOK_SCRIPT" || die "could not remove $HOOK"
+  $SUDO rmdir "$(dirname "$HOOK_SCRIPT")" 2>/dev/null
+  say "removed $HOOK"
 }
 
 # --- status ------------------------------------------------------------------
@@ -226,7 +272,8 @@ case "${1:-up}" in
   up)             router_up; laptop_up; status ;;
   laptop)         laptop_up ;;
   down)           laptop_down; rcmd "ipfw delete 11999" >/dev/null 2>&1
-                  say "router keeps $LAN_IP until it reboots" ;;
+                  say "router keeps $LAN_IP until it reboots"
+                  [ ! -e "$HOOK" ] || say "the hook is still installed and re-applies the routes on the next reconnect; remove it with uninstall-hook" ;;
   status)         status ;;
   install-hook)   install_hook ;;
   uninstall-hook) uninstall_hook ;;

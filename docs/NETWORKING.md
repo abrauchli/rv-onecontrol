@@ -136,6 +136,11 @@ kernel picks the plain one, it resolves `192.168.1.1` through your own `/32` and
 hairpins all internet traffic through the coach router. The NetworkManager hook
 (`rv-lan-access.sh install-hook`) exists to re-apply this on every reconnect.
 
+All of this only holds while the upstream router really is `192.168.1.1`, and
+with `onlink` the kernel accepts a wrong next hop without an error. So the script
+compares `GW` with the gateway of the current lease first and leaves the routes
+alone if they differ.
+
 ### No NAT is required
 
 An earlier plan assumed the return path needed SNAT — the gateway is `/24`, so it
@@ -209,6 +214,12 @@ handles that:
 ./scripts/rv-lan-access.sh install-hook     # scoped to one SSID
 ```
 
+NetworkManager runs the hook as root. So it doesn't use the script in your
+checkout or your `lan-access.conf`, which any of your programs could change, but
+root-owned copies: the script in `/usr/local/lib/rv-onecontrol/`, and the settings
+in the hook itself. **Run `install-hook` again after changing either** — and once
+if you installed the hook before it worked this way.
+
 ## The phone
 
 Because the coach router is the `MyRV_*` access point, the phone app depends on
@@ -229,7 +240,8 @@ renumbered pool and the phone will need a static address instead
 ## Reverting
 
 ```sh
-./scripts/rv-lan-access.sh down     # laptop routes, and the ipfw hole
+./scripts/rv-lan-access.sh down             # laptop routes, and the ipfw hole
+./scripts/rv-lan-access.sh uninstall-hook   # else the hook re-applies the routes
 ```
 
 Rebooting the coach router undoes everything else it did at runtime. The one
