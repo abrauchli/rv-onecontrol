@@ -281,7 +281,7 @@ adding 2:
 ⚠️ **Corrected:** the "+2" is the 2-bit **message-type** field in that composite
 byte going `STATUS → COMMAND`, and it only lined up because the source-address
 nibble happened to match. It is not a real offset. The current client instead
-**claims its own source address** and builds the CAN-id directly
+**picks its own source address** and builds the CAN-id directly
 (`session::can_id_wire`); `discover_bus_id`/`--bus` are gone (replaced by `--src`).
 
 ### RGB lights (`ActionRgb`) — verified

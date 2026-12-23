@@ -149,14 +149,9 @@ For reference, the MyRvLink `MyRvLinkCommandType` enum (the *other* backend):
 
 Transport, CRC, the CAN/session command model, the command values, address
 claim, and the device vocabulary are now all recovered and (for RGB) validated
-on the coach — see RE-STATUS.md (2026-07-20). The one remaining piece is:
-
-- **Device-table enumeration** (`GetDevices`) to build a live
-  address→`DeviceType`→`FunctionName` map, so commands target the *current* CAN
-  address with the *right* command type (relay vs dimmable vs RGB vs H-bridge)
-  instead of stale/guessed ids. The record layout is known (RE-STATUS "Q3"); the
-  live CAN address of each device comes from watching the bus. This is the gap
-  behind the interior-lights and side-awning failures.
+on the coach. A device table isn't needed for it: every node broadcasts its
+address, `DeviceType` and `FunctionName`, see TECHNICAL.md. What is still open is
+listed in RE-STATUS.md.
 
 Decompiled C# is under `.decompile/src/` (gitignored); the key assemblies are
 `OneControl.Direct.IdsCan.dll`, `IDS.Core.IDS_CAN[.Descriptors].dll`,

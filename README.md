@@ -28,6 +28,7 @@ Two things need to line up:
    onecontrol probe
    #   "Generation: OLDER (IdsCan)"   -> supported
    #   "Generation: NEWER (MyRvLink)" -> not supported yet
+   #   "Generation: UNKNOWN"          -> run it again
    ```
 
 You don't have to run `probe` yourself — every command checks automatically and,
@@ -42,7 +43,8 @@ If yours is MyRvLink and you'd like it supported, see
 With a [Rust toolchain](https://rustup.rs) installed:
 
 ```sh
-cargo install --path .        # from a checkout of this repo
+cargo install rv-onecontrol   # the released version
+cargo install --path .        # or from a checkout of this repo
 ```
 
 This puts an `onecontrol` binary on your `PATH`.
@@ -56,6 +58,9 @@ to it for you:
 onecontrol wifi                       # list MyRV_* networks in range
 onecontrol wifi connect "MyRV_20218F1191800116"
 ```
+
+It asks for the network's password if your laptop doesn't know it yet; it's the
+one you gave the phone app.
 
 **2. Find the gateway.** Its address differs between coaches, so every command
 **auto-discovers** it — you normally don't pass an address at all. To see what it
@@ -84,8 +89,8 @@ addr   name                           type
 0xe9   Side Awning                    Momentary H-Bridge
 ```
 
-Use those names (in quotes) in the commands below. The short built-ins `lights`,
-`pump`, and `heater` also work, as does a raw `0xNN` address.
+Use those names (in quotes) in the commands below. Any part of a name that only
+one device has is enough (`pump`), and a raw `0xNN` address works too.
 
 ## Everyday use
 
@@ -147,11 +152,15 @@ onecontrol name 0x7c Battery          # e.g. if your battery volts read as "Gene
 ### Turn things on and off
 
 ```sh
-onecontrol on pump
-onecontrol off heater
-onecontrol on lights
-onecontrol set "water heater" on      # any name from `onecontrol devices`
+onecontrol on pump                    # any unique part of a name will do
+onecontrol off "electric water heater"
+onecontrol on "awning light"
+onecontrol set "water pump" on        # the same as `on`
 ```
+
+The tool reads the state back and tells you whether the device confirms it. If
+the device doesn't answer or stays as it was, the exit status is not 0, so
+scripts can tell.
 
 ### Colors and dimming (RGB lights)
 
@@ -159,9 +168,12 @@ onecontrol set "water heater" on      # any name from `onecontrol devices`
 onecontrol set "accent light" '#c882d2'   # solid purple (the # is optional)
 onecontrol set "accent light" rainbow     # animated rainbow
 onecontrol set "accent light" 75          # 75% brightness
-onecontrol set "accent light" on          # back on at its last color
 onecontrol set "accent light" off
+onecontrol set "accent light" on          # full white if it was off, see below
 ```
+
+A light that is off doesn't report its last color, so `on` and a brightness then
+start from white. Name the color to get it back.
 
 ### Awnings
 
@@ -175,18 +187,24 @@ onecontrol awning "side awning" in 8         # retract for 8 seconds
 onecontrol awning "main awning" out 5 --yes  # extend for 5 seconds (see note)
 ```
 
-Retract (`in`) is confirmed. **Extend (`out`) is not fully verified**, so the
-tool requires `--yes` — extending into an obstacle is the risky direction. Never
-run awnings, slides, or jacks you can't see moving. (Names come from
-`onecontrol devices`; a raw `0xNN` address also works.)
+Both directions are confirmed on one coach. Extending (`out`) into an obstacle is
+the risky one, so the tool requires `--yes` for it. Never run awnings, slides, or
+jacks you can't see moving. (Names come from `onecontrol devices`; a raw `0xNN`
+address also works. Only movers are accepted, unless you add `--force`.)
 
 ### Generator
 
 ```sh
 onecontrol generator on
 onecontrol generator off
+onecontrol set-time                                 # set the coach clock from this computer
 onecontrol generator quiet-hours --enable --start 22:00 --end 08:00
+onecontrol generator auto-start --min-voltage 12.0 --duration 60
 ```
+
+Quiet hours keep the generator from starting **by itself**, and they go by the
+coach's own clock: if that is unset or wrong, it can start in the middle of the
+night. They apply every day unless you exempt some with `--days sat,sun`.
 
 ## Troubleshooting
 
@@ -201,7 +219,7 @@ supported coach, make sure you're targeting a real device from
 `onecontrol devices` — device addresses can change between sessions, so prefer
 the names it lists over a hard-coded `0xNN`.
 
-**"no session ack" / "no response" from a device that's clearly alive.** The
+**"no session ack" from a device that's clearly alive.** The
 tool picks an unused CAN address for itself instead of announcing a claim,
 because announcing one stops the device session from ever opening (why is still
 unknown). If you hit this anyway, name an address yourself:
@@ -213,10 +231,11 @@ onecontrol devices                         # the addresses already taken
 
 `--claim` re-enables the announced claim if you want to experiment with it.
 
-**A command is acknowledged but nothing happens.** `ok: session open` and
-`ok: device responded` mean the device *received* the command, not that it
-acted on it — a wrong command shape gets acknowledged and ignored. Read the
-state back with `onecontrol status` rather than trusting the acks.
+**A command is acknowledged but nothing happens.** `ok: session open` only means
+that the device talks to the tool; a wrong command shape is accepted and ignored.
+`ok: confirmed` means that the device's own status shows the new state, and
+`still reports` that it doesn't. Generators, movers and animations have no status
+the tool can read: check those by eye.
 
 **Can't find the gateway.** On some coaches the gateway sits on a different IP
 subnet than the one your laptop is given, so it isn't directly reachable. The
@@ -238,6 +257,7 @@ change on both machines, scripted here:
 ./scripts/rv-lan-access.sh install-hook   # survive WiFi reconnects
 ./scripts/rv-lan-access.sh status         # check both halves
 ./scripts/rv-lan-access.sh down           # revert
+./scripts/rv-lan-access.sh uninstall-hook # if you installed the hook
 ```
 
 Expect to edit the addresses at the top of the script (or
@@ -250,7 +270,8 @@ powered on.
 
 ## Use as a library
 
-The crate is usable from Rust directly (`Client::connect`, `set_state`, …). See
+The crate is usable from Rust directly (`Client::connect`, `open_session`,
+`send_command`, …). See
 the API docs on [docs.rs](https://docs.rs/rv-onecontrol) and
 [Technical details](#technical-details).
 

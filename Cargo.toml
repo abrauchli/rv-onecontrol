@@ -12,7 +12,7 @@ documentation = "https://docs.rs/rv-onecontrol"
 readme = "README.md"
 keywords = ["rv", "onecontrol", "lippert", "myrv", "canbus"]
 categories = ["command-line-utilities", "network-programming"]
-exclude = ["dump*.txt", "analysis/", "docs/"]
+exclude = ["AGENTS.md", "dump*.txt", "analysis/", "docs/"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

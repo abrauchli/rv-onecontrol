@@ -8,8 +8,10 @@ live alongside this file:
 - [`PROTOCOL.md`](PROTOCOL.md) — capture-derived reference spec.
 - [`APP-INTERNALS.md`](APP-INTERNALS.md) — what static analysis of the official
   app revealed (IDS-CAN / MyRvLink, the device model).
-- [`RE-STATUS.md`](RE-STATUS.md) — the living handoff: what's confirmed, what's
-  open, and next steps. **Start here** when picking the work back up.
+- [`RE-STATUS.md`](RE-STATUS.md) — what's confirmed, what's open, and the command
+  layouts. **Start here** when picking the work back up.
+- [`MYRVLINK.md`](MYRVLINK.md) — message layouts of the newer gateway generation,
+  which this crate doesn't command yet.
 - [`NETWORKING.md`](NETWORKING.md) — reaching the gateway without joining
   `MyRV_*`: the `192.168.1.1` collision when the coach router sits behind another
   router, and the routing that resolves it.
@@ -89,8 +91,8 @@ the RemoteControl session that follows from opening — the seed request is neve
 answered, for every device, whichever address is claimed. Supplying that *same*
 address via `--src`, which skips the claim, succeeds every time. The CLI
 therefore takes a free address quietly by default (`--claim` opts back in). The
-symptom is indistinguishable from a dead device: "no session ack", then "no
-response", while the target is visibly still broadcasting. Root cause not yet
+symptom is indistinguishable from a dead device: "no session ack", while the
+target is visibly still broadcasting. Root cause not yet
 established — a plausible guess is that the claim triggers bus-wide address
 re-arbitration, so the target's address is stale by the time the session opens.
 
@@ -98,18 +100,19 @@ re-arbitration, so the target's address is stale by the time the session opens.
 `[DIM_OFF]` is *accepted* — the session opens and the device answers — but the
 fixture does not change. Off must use the same 8-byte shape as on
 (`[DIM_OFF, 0, 0, cyc_hi, cyc_lo, cyc_hi, cyc_lo, 0]`). Beware that a session
-ack and a device response do **not** confirm the command took effect; read the
-state back. Round-tripping does work: `set <light> 30` reads back as `30%`,
+ack does **not** confirm that the command took effect, and neither does a frame
+from the device, which broadcasts about once a second anyway. So the CLI compares
+the device's next status with the command (`Client::send_command_confirmed`). Round-tripping does work: `set <light> 30` reads back as `30%`,
 which independently confirms the 0–255 level scale.
 
 ## What's implemented
 
 | Capability | Notes |
 |---|---|
-| Relay switches (on/off) | water pump, water heater, step lights, etc. |
+| Relay switches (on/off) | water pump, water heater, step lights, etc.; type 30 as well, type 31 only with `--kind` |
 | Dimmable lights | on/off and brightness |
-| RGB lights | solid color, rainbow; `on` restores color, `off` blacks out |
-| H-bridge movement | awnings/slides/jacks, held with the dead-man protocol |
+| RGB lights | solid color, rainbow; `on` keeps the color only while the light is lit (an off light reports none) |
+| H-bridge movement | awnings/slides/jacks, held with the dead-man protocol; type 33 as well, type 32 is refused |
 | Generator | on/off; quiet-hours and auto-start config (PID writes) |
 | Network clock | `set-time` broadcasts a TIME message as clock authority |
 | Status / telemetry | tank %, battery volts, switch states |
@@ -124,6 +127,7 @@ Not yet wired as commands: levelers and HVAC/thermostat (they enumerate fine).
 | IdsCan CAN-frame model + RemoteControl session handshake | High | Decompiled and validated live on the coach |
 | Session key (TEA-variant `encrypt`) | High | Session opens against the real device |
 | Relay / RGB / dimmable / H-bridge command values | High | Decompiled and live-confirmed (RGB, awning in **and** out, step light, dimmable on/off/level) |
+| Type 2 relay (30) and H-bridge (33) commands | Low | Decompiled only; the reference coach has type 1 modules |
 | Dimmable off needs the full 8-byte command | High | Live: the 1-byte form is acked and ignored |
 | Commanding without an address claim | High | Live: claiming blocks every session; `--src` works. **Why is unknown** |
 | Generator on/off, quiet-hours | High | Live-confirmed (also validates the PID-write / Diagnostic-session path) |
@@ -144,11 +148,27 @@ The crate is usable directly; see the API docs on
 [docs.rs](https://docs.rs/rv-onecontrol).
 
 ```rust
-use rv_onecontrol::{client::Client, protocol::{WATER_PUMP, LIGHT_CH1}};
+use rv_onecontrol::client::{free_address, Client, Survey};
+use rv_onecontrol::{command, session::REMOTE_CONTROL};
+use std::time::Duration;
 
 let mut c = Client::connect("192.168.1.1:6969")?;
-c.set_state(WATER_PUMP, true)?;    // pump on
-c.set_state(LIGHT_CH1, false)?;    // one light channel off
+
+// Every device tells its name and address about once a second.
+let mut bus = Survey::default();
+c.survey(&mut bus, Duration::from_secs(3), true)?;
+let devices = bus.identified();
+let pump = devices.iter().find(|d| d.name() == "Water Pump").expect("no pump");
+
+// Devices ignore a command without a session, and open none with an address
+// that is already taken.
+let src = free_address(&bus.used_addresses()).expect("no free address");
+if c.open_session(src, pump.address, REMOTE_CONTROL)? {
+    // `relay_type1` fits device type 3; see `command` for other types.
+    let state = c.send_command_confirmed(src, pump.address, &command::relay_type1(true))?;
+    println!("{state:?}");
+    c.close_session(src, pump.address, REMOTE_CONTROL)?;
+}
 # Ok::<(), std::io::Error>(())
 ```
 
@@ -162,13 +182,14 @@ To map or command devices the built-ins don't cover:
    it in the OneControl app; the tool tallies the live source addresses and
    decodes each command frame.
 
-The `analysis/` directory has the stdlib-only Python scripts used to do this
-against a decrypted capture (`cobs_decode.py` is the transport decoder).
+The `analysis/` directory has the Python scripts used to do this against a
+decrypted capture (`cobs_decode.py` is the transport decoder).
 
 **MyRvLink (newer gateways):** the app's other backend uses a different command
 grammar, addressing, and framing; this crate detects it (`onecontrol probe`) but
 does not command it. Supporting it needs a decrypted IdsCan→MyRvLink capture to
-validate against — the decompiled reference tables are already in `RE-STATUS.md`.
+validate against — the decompiled reference tables are in
+[`MYRVLINK.md`](MYRVLINK.md).
 
 [`cobs`]: https://docs.rs/rv-onecontrol/latest/rv_onecontrol/cobs/
 [`crc`]: https://docs.rs/rv-onecontrol/latest/rv_onecontrol/crc/
