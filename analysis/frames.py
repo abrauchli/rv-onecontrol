@@ -1,7 +1,7 @@
 import struct, time, sys, re
 from collections import Counter, defaultdict
 
-PATH = "/tmp/claude-1000/-home-blk/eb68cd65-32dc-4a34-a975-ddf68f4a566b/scratchpad/oc-dec.pcap"
+PATH = sys.argv[1] if len(sys.argv) > 1 else "oc-dec.pcap"
 PORT = 6969
 
 def packets(path):

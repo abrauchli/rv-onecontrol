@@ -1,6 +1,7 @@
-import struct
+import struct, sys
 from collections import defaultdict, Counter
-PATH="oc-dec.pcap"; PORT=6969
+PATH = sys.argv[1] if len(sys.argv) > 1 else "oc-dec.pcap"
+PORT=6969
 def packets(path):
     f=open(path,"rb"); struct.unpack("<I",f.read(24)[:4])
     while True:

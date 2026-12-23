@@ -1,10 +1,12 @@
-import struct
+import struct, sys
 import cobs_decode as C
 from collections import Counter, defaultdict
 
+PATH = sys.argv[1] if len(sys.argv) > 1 else "oc-dec.pcap"
+
 def decode_dir(want):
     dec=C.Cobs(); out=[]
-    for eth in C.packets("oc-dec.pcap"):
+    for eth in C.packets(PATH):
         if len(eth)<14 or struct.unpack(">H",eth[12:14])[0]!=0x0800: continue
         ip=eth[14:]
         if len(ip)<20 or ip[9]!=6: continue

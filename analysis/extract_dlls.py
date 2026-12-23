@@ -1,5 +1,6 @@
-import struct, os, lz4.block
-BLOB="blob/lib/arm64-v8a/libassemblies.arm64-v8a.blob.so"
+import struct, os, sys
+import lz4.block  # pip install lz4
+BLOB=sys.argv[1] if len(sys.argv)>1 else "blob/lib/arm64-v8a/libassemblies.arm64-v8a.blob.so"
 OUT="dlls"
 os.makedirs(OUT, exist_ok=True)
 data=open(BLOB,"rb").read()
