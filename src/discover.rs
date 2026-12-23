@@ -17,41 +17,64 @@ pub const PORT: u16 = 6969;
 /// Address the reference capture used (often off-subnet; probed as a fallback).
 pub const CAPTURE_GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 1);
 
-/// The WiFi SSID currently connected on this host, via `nmcli`.
-pub fn current_ssid() -> Option<String> {
+/// Run `nmcli` and return its output, for parsing. It translates some values
+/// ("yes") even in terse mode, hence the locale.
+fn nmcli(args: &[&str]) -> std::io::Result<String> {
     let out = Command::new("nmcli")
-        .args(["-t", "-f", "active,ssid", "dev", "wifi"])
+        .args(args)
+        .env("LC_ALL", "C.UTF-8")
         .output()
-        .ok()?;
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(rest) = line.strip_prefix("yes:") {
-            return Some(unescape_nmcli(rest));
-        }
+        .map_err(|e| std::io::Error::new(e.kind(), format!("can't run nmcli: {e}")))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(std::io::Error::other(format!("nmcli failed: {why}")));
     }
-    None
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The WiFi SSID currently connected on this host, via `nmcli`. `None` if there
+/// is none or `nmcli` failed; [`wifi_ssid`] tells the two apart.
+pub fn current_ssid() -> Option<String> {
+    wifi_ssid().ok().flatten()
+}
+
+/// The WiFi SSID currently connected on this host, if any.
+pub fn wifi_ssid() -> std::io::Result<Option<String>> {
+    // Without `--rescan no`, nmcli blocks for a new scan whenever its list is
+    // older than 30 s; the active network is in the old one too.
+    let out = nmcli(&["-t", "-f", "active,ssid", "dev", "wifi", "list", "--rescan", "no"])?;
+    Ok(active_ssid(&out))
+}
+
+fn active_ssid(nmcli_output: &str) -> Option<String> {
+    nmcli_output
+        .lines()
+        .find_map(|l| l.strip_prefix("yes:").map(unescape_nmcli))
+}
+
+/// Available `MyRV_*` SSIDs seen in a scan (deduped); empty if `nmcli` failed,
+/// see [`scan_myrv_ssids`].
+pub fn list_myrv_ssids() -> Vec<String> {
+    scan_myrv_ssids().unwrap_or_default()
 }
 
 /// Available `MyRV_*` SSIDs seen in a scan (deduped).
-pub fn list_myrv_ssids() -> Vec<String> {
+pub fn scan_myrv_ssids() -> std::io::Result<Vec<String>> {
     let mut v = Vec::new();
-    if let Ok(out) = Command::new("nmcli")
-        .args(["-t", "-f", "ssid", "dev", "wifi", "list"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let ssid = unescape_nmcli(line);
-            if ssid.starts_with("MyRV") && !v.contains(&ssid) {
-                v.push(ssid);
-            }
+    for line in nmcli(&["-t", "-f", "ssid", "dev", "wifi", "list"])?.lines() {
+        let ssid = unescape_nmcli(line);
+        if ssid.starts_with("MyRV") && !v.contains(&ssid) {
+            v.push(ssid);
         }
     }
-    v
+    Ok(v)
 }
 
-/// Connect to a WiFi SSID via NetworkManager.
+/// Connect to a WiFi SSID via NetworkManager. `nmcli` asks for the password on
+/// the terminal if it doesn't know it.
 pub fn connect_ssid(ssid: &str) -> std::io::Result<()> {
     let status = Command::new("nmcli")
-        .args(["dev", "wifi", "connect", ssid])
+        .args(["--ask", "dev", "wifi", "connect", ssid])
         .status()?;
     if status.success() {
         Ok(())
@@ -98,11 +121,7 @@ pub fn local_ipv4() -> Option<(Ipv4Addr, u8, String)> {
 
 /// The connected WiFi interface name, per `nmcli`.
 fn wifi_iface() -> Option<String> {
-    let out = Command::new("nmcli")
-        .args(["-t", "-f", "device,type,state", "dev"])
-        .output()
-        .ok()?;
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in nmcli(&["-t", "-f", "device,type,state", "dev"]).ok()?.lines() {
         let f: Vec<&str> = line.splitn(3, ':').collect();
         if f.len() == 3 && f[1] == "wifi" && f[2].starts_with("connected") {
             return Some(f[0].to_string());
@@ -233,4 +252,16 @@ pub fn subnet_hosts(ip: Ipv4Addr) -> Vec<Ipv4Addr> {
         .map(|h| Ipv4Addr::new(o[0], o[1], o[2], h))
         .filter(|&h| h != ip)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_active_ssid_is_found_and_unescaped() {
+        let out = "no:Other\nyes:MyRV\\:1\nno:MyRV_2\n";
+        assert_eq!(active_ssid(out).as_deref(), Some("MyRV:1"));
+        assert_eq!(active_ssid("no:Other\n"), None);
+    }
 }
