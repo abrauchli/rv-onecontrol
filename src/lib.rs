@@ -22,10 +22,27 @@
 //! README's compatibility section.
 //!
 //! ```no_run
-//! use rv_onecontrol::{client::Client, protocol::WATER_PUMP};
+//! use rv_onecontrol::client::{free_address, Client, Survey};
+//! use rv_onecontrol::{command, session::REMOTE_CONTROL};
+//! use std::time::Duration;
 //!
 //! let mut c = Client::connect("192.168.1.1:6969")?;
-//! c.set_state(WATER_PUMP, true)?;   // pump on
+//!
+//! // Every device tells its name and address about once a second.
+//! let mut bus = Survey::default();
+//! c.survey(&mut bus, Duration::from_secs(3), true)?;
+//! let devices = bus.identified();
+//! let pump = devices.iter().find(|d| d.name() == "Water Pump").expect("no pump");
+//!
+//! // Devices ignore a command without a session, and open none with an address
+//! // that is already taken.
+//! let src = free_address(&bus.used_addresses()).expect("no free address");
+//! if c.open_session(src, pump.address, REMOTE_CONTROL)? {
+//!     // `relay_type1` fits device type 3; see `command` for other types.
+//!     let state = c.send_command_confirmed(src, pump.address, &command::relay_type1(true))?;
+//!     println!("{state:?}");
+//!     c.close_session(src, pump.address, REMOTE_CONTROL)?;
+//! }
 //! # Ok::<(), std::io::Error>(())
 //! ```
 

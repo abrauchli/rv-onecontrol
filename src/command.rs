@@ -35,6 +35,27 @@ pub fn relay_type2(on: bool) -> Command {
 }
 
 // ---------------------------------------------------------------------------
+// H-bridge movers (awning/slide/jack), again in two generations. See
+// `docs/RE-STATUS.md`, "H-bridge movement".
+
+/// **H-bridge Type 1** (`DEVICE_TYPE` 6): opcode 0, `data[0]` is the relay
+/// bitfield, see [`crate::protocol::MOVE_IN`] and its siblings.
+pub fn hbridge_type1(code: u8) -> Command {
+    (0x00, vec![code])
+}
+
+/// Directions of a Type 2 H-bridge. For an awning, forward extends.
+pub const HBRIDGE2_STOP: u8 = 0;
+pub const HBRIDGE2_FORWARD: u8 = 1;
+pub const HBRIDGE2_REVERSE: u8 = 2;
+
+/// **H-bridge Type 2** (`DEVICE_TYPE` 33): the direction is the opcode, with an
+/// empty payload. From the decompile; not tried on hardware.
+pub fn hbridge_type2(direction: u8) -> Command {
+    (direction, Vec::new())
+}
+
+// ---------------------------------------------------------------------------
 // RGB accent lights (`LogicalDeviceLightRgbCommand`): command_byte = 0, an
 // 8-byte payload `[mode, R, G, B, autoOff, intervalMSB, intervalLSB, 0]`.
 
@@ -97,6 +118,47 @@ pub fn generator(on: bool) -> Command {
     (0x00, vec![if on { 2 } else { 1 }])
 }
 
+/// A brightness percentage as the 0–255 level a dimmable takes.
+pub fn level_from_percent(pct: u8) -> u8 {
+    ((pct.min(100) as u16 * 255 + 50) / 100) as u8
+}
+
+/// Whether a device status can show that `cmd` took effect at all. It can't for
+/// the generator, movers, Type 2 relays and animations: their status is not
+/// decoded.
+pub fn is_confirmable(cmd: &Command) -> bool {
+    use crate::status::Sample;
+    let light = Sample::Light { on: false, v: [0; 3] };
+    confirmed_by(cmd, Sample::Byte(0)).or(confirmed_by(cmd, light)).is_some()
+}
+
+/// Whether a status read from the target after `cmd` shows the state `cmd` asks
+/// for. `None` if the status says nothing about it, see [`is_confirmable`].
+pub fn confirmed_by(cmd: &Command, status: crate::status::Sample) -> Option<bool> {
+    use crate::status::Sample;
+    // Levels are read back as sent; leave room for rounding on the device.
+    let near = |a: u8, b: u8| a.abs_diff(b) <= 3;
+    match status {
+        Sample::Byte(v) if *cmd == relay_type1(true) => Some(v != 0),
+        Sample::Byte(v) if *cmd == relay_type1(false) => Some(v == 0),
+        Sample::Light { on, .. } if *cmd == rgb_off() || *cmd == dimmable(0) => Some(!on),
+        Sample::Light { on, v } => {
+            let &[_, a, b, c, ..] = cmd.1.as_slice() else {
+                return None;
+            };
+            if *cmd == dimmable(a) {
+                // A dimmable repeats its level: <level> 00 <level>.
+                Some(on && near(v[0], a))
+            } else if *cmd == rgb_solid([a, b, c]) {
+                Some(on && near(v[0], a) && near(v[1], b) && near(v[2], c))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The generator auto-start low-voltage threshold as the device's 16.16
 /// fixed-point PID value (volts × 65536), per `GENERATOR_AUTO_START_LOW_VOLTAGE`
 /// (PID 150, scale 1/65536).
@@ -132,6 +194,41 @@ mod tests {
         // Captured solid set of eb99f7 echoed `01 eb 99 f7 …`.
         assert_eq!(rgb_solid([0xeb, 0x99, 0xf7]), (0x00, vec![0x01, 0xeb, 0x99, 0xf7, 0, 0, 0, 0]));
         assert_eq!(rgb_off(), (0x00, vec![0x00, 0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn a_status_confirms_only_the_matching_command() {
+        use crate::status::Sample;
+        let light = |on, v| Sample::Light { on, v };
+        assert_eq!(confirmed_by(&relay_type1(true), Sample::Byte(1)), Some(true));
+        assert_eq!(confirmed_by(&relay_type1(true), Sample::Byte(0)), Some(false));
+        assert_eq!(confirmed_by(&relay_type1(false), Sample::Byte(0)), Some(true));
+        assert_eq!(confirmed_by(&dimmable(0), light(false, [0; 3])), Some(true));
+        assert_eq!(confirmed_by(&dimmable(77), light(true, [77, 0, 77])), Some(true));
+        assert_eq!(confirmed_by(&dimmable(77), light(true, [200, 0, 200])), Some(false));
+        assert_eq!(confirmed_by(&dimmable(77), light(false, [0; 3])), Some(false));
+        let purple = [0xc8, 0x82, 0xd2];
+        assert_eq!(confirmed_by(&rgb_solid(purple), light(true, purple)), Some(true));
+        assert_eq!(confirmed_by(&rgb_solid(purple), light(true, [0xff; 3])), Some(false));
+        // A red RGB light, while the fixture still shows magenta.
+        assert_eq!(confirmed_by(&rgb_solid([255, 0, 0]), light(true, [255, 0, 255])), Some(false));
+    }
+
+    #[test]
+    fn commands_without_a_decoded_status_are_not_confirmable() {
+        for cmd in [generator(true), generator(false), rgb_rainbow(750), hbridge_type1(4), relay_type2(true), relay_type2(false)] {
+            assert!(!is_confirmable(&cmd), "{cmd:?}");
+        }
+        for cmd in [relay_type1(true), relay_type1(false), dimmable(0), dimmable(9), rgb_off(), rgb_solid([1, 2, 3])] {
+            assert!(is_confirmable(&cmd), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn hbridge_generations() {
+        assert_eq!(hbridge_type1(crate::protocol::MOVE_IN), (0, vec![4]));
+        assert_eq!(hbridge_type2(HBRIDGE2_FORWARD), (1, vec![]));
+        assert_eq!(hbridge_type2(HBRIDGE2_REVERSE), (2, vec![]));
     }
 
     #[test]

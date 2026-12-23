@@ -2,11 +2,9 @@
 //!
 //! Everything this gateway speaks is a single **29-bit IDS-CAN frame** bridged
 //! over the TCP/COBS transport. A device **ignores a `COMMAND` frame unless a
-//! `RemoteControl` session to it is open**, which is why our switch/RGB commands
-//! silently no-op: we send the (correct) command bytes but never open a session.
+//! `RemoteControl` session to it is open**.
 //!
-//! This module recovers the two things that made the session impossible to
-//! replicate before:
+//! This module holds the two things a session needs:
 //!
 //! 1. The **CAN-ID codec** — how `(message-type, source-addr, target-addr,
 //!    opcode)` pack into the 4 wire bytes we had been mis-reading as
@@ -33,12 +31,16 @@
 //! transaction" (`0x42/0x43/0x44/0x45` = 66/67/68/69); the 4-byte "client token"
 //! in the commit frame was the `Encrypt(seed)` key.
 //!
-//! Nothing here is validated against live hardware yet — we have no captured
-//! `seed → key` pair to pin `encrypt` against the device. The reference vectors
-//! in the tests only guard the algorithm against regression.
+//! Confirmed live: a real device opens a session for the keys `encrypt` computes
+//! (`docs/RE-STATUS.md`). The reference vectors in the tests are self-computed
+//! and only guard the algorithm against regression.
 
 /// IDS-CAN message types (`091:2527`). Point-to-point types have bit 7 set.
 pub const MSG_NETWORK: u8 = 0;
+/// Identity and status broadcasts, sent by every node at about 1 Hz.
+pub const MSG_CIRCUIT_ID: u8 = 1;
+pub const MSG_DEVICE_ID: u8 = 2;
+pub const MSG_DEVICE_STATUS: u8 = 3;
 /// Network TIME broadcast (a device acting as clock authority, `091:2525`).
 pub const MSG_TIME: u8 = 7;
 pub const MSG_REQUEST: u8 = 128;

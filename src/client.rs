@@ -1,8 +1,10 @@
 //! Blocking TCP client for the OneControl gateway.
 
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
 
 use crate::cobs::{self, Decoder};
 use crate::command::Command;
@@ -18,25 +20,187 @@ pub const DEFAULT_ADDR: &str = "192.168.1.1:6969";
 /// the single-client session).
 pub type Session = (Option<u8>, std::collections::BTreeMap<u8, [u8; 3]>, usize);
 
+/// How long [`Client::connect`] waits for an answer, and a write for the
+/// gateway to take the data.
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long after a command to look for a status broadcast that confirms it.
+/// Devices broadcast their status at about 1 Hz, and the first one may predate
+/// the change.
+const READ_BACK: Duration = Duration::from_millis(2500);
+
+/// How long to keep the session and the connection after a command that can't be
+/// read back. Hanging up at once could cost the command: closing a socket with
+/// unread data resets the connection.
+const SETTLE: Duration = Duration::from_millis(800);
+
 pub struct Client {
     stream: TcpStream,
     decoder: Decoder,
+    /// Payloads decoded but not handed out yet.
+    pending: VecDeque<Vec<u8>>,
+}
+
+/// What one pass over the stream revealed; filled by [`Client::survey`].
+///
+/// Everything is collected in the same pass on purpose: the gateway dumps a
+/// burst of state right after connect, and a separate earlier pass for one of
+/// these would swallow the others.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct Survey {
+    /// The `GatewayInformation` event, sent only by the newer MyRvLink
+    /// generation.
+    pub gateway_info: Option<Vec<u8>>,
+    /// Payloads received. 0 usually means another client holds the gateway.
+    pub total: usize,
+    /// Short status frames, sent only by the older IdsCan generation.
+    pub oldgen: usize,
+    /// Every address heard, identified or not.
+    pub devices: BTreeMap<u8, DeviceInfo>,
+    /// The latest status of each address.
+    pub samples: BTreeMap<u8, crate::status::Sample>,
+    /// The coach clock, if a device broadcast it: `(epoch since 2000, tz byte)`.
+    pub clock: Option<(u32, u8)>,
+    /// Addresses announced in a claim, whose node may not have spoken yet.
+    claimed: HashSet<u8>,
+}
+
+impl Survey {
+    /// Take in one payload.
+    pub fn absorb(&mut self, p: &[u8]) {
+        self.total += 1;
+        // GatewayInformation: 13-byte payload, EventType 0x01, and a plausible
+        // (small) protocol-version-major in byte 1 to avoid a stray old-gen
+        // frame that happens to start 0x01.
+        if self.gateway_info.is_none() && p.len() >= 13 && p[0] == 0x01 && p[1] <= 0x10 {
+            self.gateway_info = Some(p.to_vec());
+        }
+        // old-gen short status: <op> 03 <id> <val…>.
+        if p.len() >= 4 && p[1] == 0x03 && matches!(p[0], 0x01 | 0x05 | 0x08) {
+            self.oldgen += 1;
+        }
+        if let Some((id, s)) = crate::status::parse(p) {
+            self.samples.insert(id, s);
+        }
+        if let Some(f) = session::parse_frame(p) {
+            absorb_identity(&mut self.devices, &f);
+            if let Some(a) = claimed_address(&f) {
+                self.claimed.insert(a);
+            }
+            if let Some(t) = session::msg::parse_time_message(&f) {
+                self.clock = Some(t);
+            }
+        }
+    }
+
+    /// The devices that identified themselves.
+    pub fn identified(&self) -> Vec<DeviceInfo> {
+        identified(self.devices.clone())
+    }
+
+    /// Every address that is taken, including nodes that were heard but did not
+    /// identify themselves.
+    pub fn used_addresses(&self) -> HashSet<u8> {
+        self.devices.keys().chain(&self.claimed).copied().collect()
+    }
+}
+
+/// Pick a source address nothing on the bus is using, without announcing it.
+///
+/// Starts high: enumeration shows real devices spread across the whole range,
+/// but the upper end is the least populated on the coaches seen so far. A
+/// session opened from a taken address is never acknowledged, so pass every
+/// address heard ([`Survey::used_addresses`]) and the target's.
+pub fn free_address(used: &HashSet<u8>) -> Option<u8> {
+    (0xb0..=0xef)
+        .chain(0x20..=0xaf)
+        .find(|a| !used.contains(a))
+}
+
+/// The address a NETWORK frame claims. Only a claim comes from the broadcast
+/// address; in a node's own NETWORK broadcast the first byte is its status.
+fn claimed_address(f: &session::RxFrame) -> Option<u8> {
+    (f.msg_type == session::MSG_NETWORK
+        && f.src == session::ADDRESS_BROADCAST
+        && f.data.len() >= 8)
+        .then(|| f.data[0])
 }
 
 impl Client {
     /// Connect to the gateway.
     pub fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
-        let stream = TcpStream::connect(addr)?;
-        stream.set_nodelay(true).ok();
-        Ok(Client {
-            stream,
-            decoder: Decoder::new(),
-        })
+        let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to");
+        for a in addr.to_socket_addrs()? {
+            match TcpStream::connect_timeout(&a, IO_TIMEOUT) {
+                Ok(stream) => {
+                    stream.set_nodelay(true).ok();
+                    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+                    return Ok(Client {
+                        stream,
+                        decoder: Decoder::new(),
+                        pending: VecDeque::new(),
+                    });
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 
     fn send_wire(&mut self, wire: &[u8]) -> io::Result<()> {
-        self.stream.write_all(wire)?;
-        self.stream.flush()
+        self.stream.write_all(wire).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the gateway stopped accepting data",
+            ),
+            _ => e,
+        })
+    }
+
+    /// Fill `buf` from the socket, waiting until `deadline` at most. `None` on a
+    /// timeout; a connection closed by the gateway is an error, so that callers
+    /// can tell it from a quiet bus.
+    fn read_some(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<Option<usize>> {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            self.stream
+                .set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+            match self.stream.read(buf) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "the gateway closed the connection",
+                    ))
+                }
+                Ok(n) => return Ok(Some(n)),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// The next CRC-valid payload, or `None` once `deadline` has passed.
+    fn next_payload(&mut self, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Some(p) = self.pending.pop_front() {
+                return Ok(Some(p));
+            }
+            let Some(n) = self.read_some(&mut buf, deadline)? else {
+                return Ok(None);
+            };
+            self.pending.extend(self.decoder.push(&buf[..n]));
+        }
     }
 
     /// Send a raw IDS-CAN payload (without CRC/framing — this adds both).
@@ -55,6 +219,12 @@ impl Client {
     }
 
     /// Set a device on or off (default device table id).
+    ///
+    /// Sends one command from a fixed source address without opening a session,
+    /// which devices drop.
+    #[deprecated(
+        note = "opens no session, so devices ignore it; use `open_session` and `send_command`"
+    )]
     pub fn set_state(&mut self, device: Device, on: bool) -> io::Result<()> {
         self.send_wire(&protocol::set_state_wire(device, on))
     }
@@ -221,23 +391,29 @@ impl Client {
         &mut self,
         dur: Duration,
     ) -> io::Result<(Option<Vec<u8>>, usize, usize)> {
-        let mut gw_info: Option<Vec<u8>> = None;
-        let mut total = 0usize;
-        let mut oldgen = 0usize;
-        self.read_payloads_for(dur, |p| {
-            total += 1;
-            // v2 GatewayInformation: 13-byte payload, EventType 0x01, and a
-            // plausible (small) protocol-version-major in byte 1 to avoid a
-            // stray old-gen frame that happens to start 0x01.
-            if gw_info.is_none() && p.len() >= 13 && p[0] == 0x01 && p[1] <= 0x10 {
-                gw_info = Some(p.to_vec());
+        let mut s = Survey::default();
+        self.read_payloads_for(dur, |p| s.absorb(p))?;
+        Ok((s.gateway_info, s.total, s.oldgen))
+    }
+
+    /// Listen for `dur` and add everything heard to `survey`: the protocol
+    /// generation, the devices, their status and the coach clock, in one pass.
+    /// With `stop_on_newer` it returns as soon as the gateway turns out to be of
+    /// the newer generation. `survey` keeps what was read before an error.
+    pub fn survey(
+        &mut self,
+        survey: &mut Survey,
+        dur: Duration,
+        stop_on_newer: bool,
+    ) -> io::Result<()> {
+        self.read_payloads_until(dur, |p| {
+            survey.absorb(p);
+            if stop_on_newer && survey.gateway_info.is_some() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
-            // old-gen short status: <op> 03 <id> <val…>.
-            if p.len() >= 4 && p[1] == 0x03 && matches!(p[0], 0x01 | 0x05 | 0x08) {
-                oldgen += 1;
-            }
-        })?;
-        Ok((gw_info, total, oldgen))
+        })
     }
 
     /// Read raw socket bytes for `dur`, invoking `on_bytes` for each chunk.
@@ -248,45 +424,40 @@ impl Client {
         dur: Duration,
         mut on_bytes: F,
     ) -> io::Result<()> {
-        self.stream
-            .set_read_timeout(Some(Duration::from_millis(250)))?;
-        let deadline = std::time::Instant::now() + dur;
+        let deadline = Instant::now() + dur;
         let mut buf = [0u8; 4096];
-        while std::time::Instant::now() < deadline {
-            match self.stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => on_bytes(&buf[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
-                Err(e) => return Err(e),
-            }
+        while let Some(n) = self.read_some(&mut buf, deadline)? {
+            on_bytes(&buf[..n]);
         }
         Ok(())
     }
 
     /// Read for `dur`, invoking `on_payload` for every complete, CRC-valid
     /// IDS-CAN payload received. Useful for `monitor` and for discovering
-    /// device ids / the device table id.
+    /// device ids / the device table id. Fails with
+    /// [`io::ErrorKind::ConnectionAborted`] if the gateway hangs up before `dur`
+    /// is over; the payloads up to then have been handed to `on_payload`.
     pub fn read_payloads_for<F: FnMut(&[u8])>(
         &mut self,
         dur: Duration,
         mut on_payload: F,
     ) -> io::Result<()> {
-        self.stream
-            .set_read_timeout(Some(Duration::from_millis(250)))?;
-        let deadline = std::time::Instant::now() + dur;
-        let mut buf = [0u8; 4096];
-        while std::time::Instant::now() < deadline {
-            match self.stream.read(&mut buf) {
-                Ok(0) => break, // connection closed
-                Ok(n) => {
-                    for p in self.decoder.push(&buf[..n]) {
-                        on_payload(&p);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
-                Err(e) => return Err(e),
+        self.read_payloads_until(dur, |p| {
+            on_payload(p);
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// Like [`Self::read_payloads_for`], but `on_payload` can end it early.
+    pub fn read_payloads_until<F: FnMut(&[u8]) -> ControlFlow<()>>(
+        &mut self,
+        dur: Duration,
+        mut on_payload: F,
+    ) -> io::Result<()> {
+        let deadline = Instant::now() + dur;
+        while let Some(p) = self.next_payload(deadline)? {
+            if on_payload(&p).is_break() {
+                break;
             }
         }
         Ok(())
@@ -314,7 +485,7 @@ impl Client {
 /// matters: the gateway dumps a burst of device state right after connect, so a
 /// separate enumeration pass beforehand swallows it and the following snapshot
 /// comes back half empty.
-pub fn absorb_identity(map: &mut std::collections::BTreeMap<u8, DeviceInfo>, f: &session::RxFrame) {
+pub fn absorb_identity(map: &mut BTreeMap<u8, DeviceInfo>, f: &session::RxFrame) {
     // Identity broadcasts carry the real device address as the src; skip the
     // broadcast address (address-claim frames).
     if f.src == session::ADDRESS_BROADCAST {
@@ -322,16 +493,16 @@ pub fn absorb_identity(map: &mut std::collections::BTreeMap<u8, DeviceInfo>, f: 
     }
     let e = map.entry(f.src).or_insert_with(|| DeviceInfo::new(f.src));
     match f.msg_type {
-        0 if f.data.len() >= 8 => {
+        session::MSG_NETWORK if f.data.len() >= 8 => {
             // NETWORK: [status][protocolVersion][MAC48]
             e.status = Some(f.data[0]);
             e.mac = Some([f.data[2], f.data[3], f.data[4], f.data[5], f.data[6], f.data[7]]);
         }
-        1 if f.data.len() >= 4 => {
+        session::MSG_CIRCUIT_ID if f.data.len() >= 4 => {
             // CIRCUIT_ID: u32 BE
             e.circuit_id = Some(u32::from_be_bytes([f.data[0], f.data[1], f.data[2], f.data[3]]));
         }
-        2 if f.data.len() >= 7 => {
+        session::MSG_DEVICE_ID if f.data.len() >= 7 => {
             // DEVICE_ID: [ProductId u16][prodInst][DeviceType][FunctionName u16][devInst<<4|funcInst][caps?]
             e.product_id = Some(u16::from_be_bytes([f.data[0], f.data[1]]));
             e.device_type = Some(f.data[3]);
@@ -427,12 +598,13 @@ pub enum LowVoltage {
 /// Result of a high-level [`Client::control`] call, for reporting to the user.
 #[derive(Debug, Clone)]
 pub struct ControlOutcome {
-    /// The CAN source address we claimed (or were given) for this session.
+    /// The CAN source address we picked (or were given) for this session.
     pub src: u8,
     /// Whether the `RemoteControl` seed/key handshake completed.
     pub session_opened: bool,
-    /// Whether the target device emitted any frame after the command (an echo /
-    /// status update — evidence the command was received).
+    /// Whether the target broadcast a status that matches the command after it
+    /// was sent. Stays `false` for commands whose effect the status doesn't
+    /// show, see [`crate::command::confirmed_by`].
     pub device_responded: bool,
 }
 
@@ -443,11 +615,6 @@ pub struct ControlOutcome {
 // 500 ms, SESSION_TIMEOUT 5 s.
 
 impl Client {
-    fn send_frame(&mut self, wire: &[u8]) -> io::Result<()> {
-        self.stream.write_all(wire)?;
-        self.stream.flush()
-    }
-
     /// Claim a CAN source address the way the app does (`AddressClaimManager`,
     /// `091:6985`): listen ~1 s to see which addresses are in use, pick a free
     /// one, broadcast a NETWORK address-claim `[addr, protoVer, MAC48]`, wait
@@ -456,7 +623,7 @@ impl Client {
     /// `mac` is our node identity (use a locally-administered value); a numeric-
     /// ally lower MAC wins contention. `preferred`, if free, is tried first.
     pub fn claim_address(&mut self, mac: [u8; 6], preferred: Option<u8>) -> io::Result<u8> {
-        self.claim_address_avoiding(mac, preferred, &std::collections::HashSet::new())
+        self.claim_address_avoiding(mac, preferred, &HashSet::new())
     }
 
     /// Like [`Self::claim_address`], but also avoids addresses the caller
@@ -472,7 +639,7 @@ impl Client {
         &mut self,
         mac: [u8; 6],
         preferred: Option<u8>,
-        known_used: &std::collections::HashSet<u8>,
+        known_used: &HashSet<u8>,
     ) -> io::Result<u8> {
         // 1. Listen to learn addresses currently on the bus.
         let mut used = known_used.clone();
@@ -480,10 +647,7 @@ impl Client {
             if session::is_valid_device_address(f.src) {
                 used.insert(f.src);
             }
-            // A NETWORK claim advertises the claimed address in data[0].
-            if f.msg_type == session::MSG_NETWORK && !f.data.is_empty() {
-                used.insert(f.data[0]);
-            }
+            used.extend(claimed_address(f));
         })?;
 
         // 2. Candidate addresses: the caller's preference, then a mid-range sweep
@@ -504,16 +668,15 @@ impl Client {
                 0,
                 &session::msg::address_claim(addr, mac),
             );
-            self.send_frame(&claim)?;
+            self.send_wire(&claim)?;
 
-            // 3. Wait the claim timeout; a competing claim for the same address
-            //    from a lower MAC means we lose and must pick another.
+            // 3. Wait the claim timeout. A node already talking from this
+            //    address, or a competing claim for it from a lower MAC, means we
+            //    lose and must pick another.
             let mut lost = false;
             self.read_frames_for(Duration::from_millis(1100), |f| {
-                if f.msg_type == session::MSG_NETWORK
-                    && f.data.len() >= 8
-                    && f.data[0] == addr
-                    && f.data[2..8] < mac[..]
+                if f.src == addr
+                    || (claimed_address(f) == Some(addr) && f.data[2..8] < mac[..])
                 {
                     lost = true;
                 }
@@ -535,7 +698,6 @@ impl Client {
     /// request every 500 ms. Returns `true` once the session is open, `false` on
     /// timeout (e.g. a device that doesn't gate this command behind a session).
     pub fn open_session(&mut self, src: u8, target: u8, session: session::SessionId) -> io::Result<bool> {
-        self.stream.set_read_timeout(Some(Duration::from_millis(200)))?;
         let seed_req = session::build_frame(
             session::MSG_REQUEST,
             src,
@@ -543,25 +705,15 @@ impl Client {
             session::SESSION_REQUEST_SEED,
             &session::msg::request_seed(session),
         );
-        self.send_frame(&seed_req)?;
-        let mut last_tx = std::time::Instant::now();
+        self.send_wire(&seed_req)?;
+        let mut last_tx = Instant::now();
         let mut sent_key = false;
-        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
-        let mut buf = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_millis(2500);
 
-        while std::time::Instant::now() < deadline {
-            let payloads = match self.stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => self.decoder.push(&buf[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Vec::new(),
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => Vec::new(),
-                Err(e) => return Err(e),
-            };
-            for p in &payloads {
-                let Some(f) = session::parse_frame(p) else { continue };
-                if f.src != target {
-                    continue;
-                }
+        while Instant::now() < deadline {
+            let tick = deadline.min(Instant::now() + Duration::from_millis(200));
+            let frame = self.next_payload(tick)?.and_then(|p| session::parse_frame(&p));
+            if let Some(f) = frame.filter(|f| f.src == target) {
                 if !sent_key {
                     if let Some(seed) = session::msg::parse_seed_response(session, &f) {
                         let key = session::build_frame(
@@ -571,8 +723,7 @@ impl Client {
                             session::SESSION_TRANSMIT_KEY,
                             &session::msg::transmit_key(session, seed),
                         );
-                        self.stream.write_all(&key)?;
-                        self.stream.flush()?;
+                        self.send_wire(&key)?;
                         sent_key = true;
                     }
                 } else if session::msg::is_session_open_ack(session, &f) {
@@ -580,8 +731,8 @@ impl Client {
                 }
             }
             if !sent_key && last_tx.elapsed() > Duration::from_millis(500) {
-                self.send_frame(&seed_req)?;
-                last_tx = std::time::Instant::now();
+                self.send_wire(&seed_req)?;
+                last_tx = Instant::now();
             }
         }
         Ok(false)
@@ -596,7 +747,7 @@ impl Client {
             session::SESSION_HEARTBEAT,
             &session::msg::session_id_only(session),
         );
-        self.send_frame(&f)
+        self.send_wire(&f)
     }
 
     /// End a session (`SESSION_END`).
@@ -608,7 +759,7 @@ impl Client {
             session::SESSION_END,
             &session::msg::session_id_only(session),
         );
-        self.send_frame(&f)
+        self.send_wire(&f)
     }
 
     /// Passively enumerate the devices on the bus, exactly as the app does — no
@@ -617,10 +768,12 @@ impl Client {
     /// `CIRCUIT_ID` (type 1), `DEVICE_ID` (type 2 → DeviceType + FunctionName +
     /// instances + ProductId), `DEVICE_STATUS` (type 3). We accumulate them per
     /// source address over `dur` (~3 s captures the full 1 Hz set) and keep the
-    /// addresses that produced a `DEVICE_ID` (a fully-identified device). All
+    /// addresses that produced a `DEVICE_ID` (a fully-identified device). To
+    /// pick a free source address, use [`Self::survey`] instead: it also knows
+    /// the addresses that were heard but not identified. All
     /// multi-byte fields are big-endian. See `docs/RE-STATUS.md`.
     pub fn enumerate_devices(&mut self, dur: Duration) -> io::Result<Vec<DeviceInfo>> {
-        let mut map: std::collections::BTreeMap<u8, DeviceInfo> = std::collections::BTreeMap::new();
+        let mut map: BTreeMap<u8, DeviceInfo> = BTreeMap::new();
         self.read_frames_for(dur, |f| absorb_identity(&mut map, f))?;
         Ok(identified(map))
     }
@@ -628,7 +781,7 @@ impl Client {
     /// Send one device `COMMAND` (opcode + data from [`crate::command`]).
     pub fn send_command(&mut self, src: u8, target: u8, cmd: &Command) -> io::Result<()> {
         let (opcode, data) = cmd;
-        self.send_frame(&session::build_frame(session::MSG_COMMAND, src, target, *opcode, data))
+        self.send_wire(&session::build_frame(session::MSG_COMMAND, src, target, *opcode, data))
     }
 
     /// Broadcast the in-motion-lockout disarm the app sends before moving a
@@ -645,7 +798,7 @@ impl Client {
                 session::REQUEST_DISABLE_LOCKOUT,
                 &[magic],
             );
-            self.send_frame(&f)?;
+            self.send_wire(&f)?;
         }
         Ok(())
     }
@@ -674,7 +827,7 @@ impl Client {
             &session::msg::time_message(epoch, 0, tz),
         );
         for i in 0..3 {
-            self.send_frame(&frame)?;
+            self.send_wire(&frame)?;
             if i < 2 {
                 std::thread::sleep(Duration::from_millis(150));
             }
@@ -695,11 +848,16 @@ impl Client {
             &session::msg::pid_write(pid, value),
         );
         for _ in 0..6 {
-            self.send_frame(&frame)?;
+            self.send_wire(&frame)?;
             let mut ok = false;
-            self.read_frames_for(Duration::from_millis(400), |f| {
-                if f.src == target && session::msg::parse_pid_response(pid, f) == Some(value) {
-                    ok = true;
+            self.read_payloads_until(Duration::from_millis(400), |p| {
+                ok = session::parse_frame(p).is_some_and(|f| {
+                    f.src == target && session::msg::parse_pid_response(pid, &f) == Some(value)
+                });
+                if ok {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
                 }
             })?;
             if ok {
@@ -713,6 +871,11 @@ impl Client {
     /// Diagnostic session. Writes `GENERATOR_QUIET_HOURS_ENABLED` (155) plus, when
     /// provided, start (148) / end (149) minutes-since-midnight and the
     /// disabled-days mask (447). Returns `(session_opened, [(pid_label, ok)…])`.
+    ///
+    /// The enable flag is written last when enabling and first when disabling,
+    /// and the first unconfirmed write ends the batch, so quiet hours are never
+    /// enabled with a window that wasn't stored. Writes not attempted are absent
+    /// from the result.
     pub fn set_quiet_hours(
         &mut self,
         src: u8,
@@ -729,7 +892,7 @@ impl Client {
         }
         let mut results: Vec<(&'static str, bool)> = Vec::new();
         // Heartbeat before each write so the session never lapses mid-batch.
-        let mut writes: Vec<(&'static str, u16, u64)> = vec![("enabled", 155, enabled as u64)];
+        let mut writes: Vec<(&'static str, u16, u64)> = Vec::new();
         if let Some(s) = start_min {
             writes.push(("start", 148, s as u64));
         }
@@ -739,9 +902,15 @@ impl Client {
         if let Some(d) = disabled_days {
             writes.push(("days", 447, d as u64));
         }
+        let at = if enabled { writes.len() } else { 0 };
+        writes.insert(at, ("enabled", 155, enabled as u64));
         for (label, pid, value) in writes {
             self.session_heartbeat(src, target, sess)?;
-            results.push((label, self.pid_write(src, target, pid, value)?));
+            let ok = self.pid_write(src, target, pid, value)?;
+            results.push((label, ok));
+            if !ok {
+                break;
+            }
         }
         self.close_session(src, target, sess).ok();
         Ok((true, results))
@@ -752,6 +921,10 @@ impl Client {
     /// low-voltage threshold (disable, or a voltage → PID 150 + enable PID 446),
     /// auto-run duration minutes (PID 152), and minimum off-time minutes (PID
     /// 153). Matches the app's `PerformCommand(AutoStart*Mode)` (assembly 177).
+    ///
+    /// Low-voltage auto-start is not enabled (and `low-voltage-enabled` absent
+    /// from the result) if the threshold wasn't confirmed: the generator could
+    /// start by itself at whatever threshold was stored before.
     pub fn set_auto_start(
         &mut self,
         src: u8,
@@ -766,17 +939,21 @@ impl Client {
             return Ok((false, Vec::new()));
         }
         let mut results: Vec<(&'static str, bool)> = Vec::new();
-        let mut write = |c: &mut Self, label, pid, value| -> io::Result<()> {
+        let mut write = |c: &mut Self, label, pid, value| -> io::Result<bool> {
             c.session_heartbeat(src, target, sess)?;
             let ok = c.pid_write(src, target, pid, value)?;
             results.push((label, ok));
-            Ok(())
+            Ok(ok)
         };
         match low_voltage {
-            Some(LowVoltage::Disable) => write(self, "low-voltage-enabled", 446, 0)?,
+            Some(LowVoltage::Disable) => {
+                write(self, "low-voltage-enabled", 446, 0)?;
+            }
             Some(LowVoltage::Volts(v)) => {
-                write(self, "low-voltage", 150, crate::command::volts_fixed(v))?;
-                write(self, "low-voltage-enabled", 446, 1)?;
+                let stored = write(self, "low-voltage", 150, crate::command::volts_fixed(v))?;
+                if stored {
+                    write(self, "low-voltage-enabled", 446, 1)?;
+                }
             }
             None => {}
         }
@@ -790,33 +967,62 @@ impl Client {
         Ok((true, results))
     }
 
-    /// High-level one-shot: claim an address (unless `src_override` is set), open
-    /// a `RemoteControl` session to `target`, send `cmd`, note any device
-    /// response, then close the session. This is the full, faithful path the app
-    /// uses for switches / RGB / dimmable commands.
+    /// Send `cmd` and watch the target's status broadcasts for up to 2.5 s, until
+    /// one matches the command. `None` if no status said anything about it (see
+    /// [`crate::command::confirmed_by`]), else whether the last one matched and
+    /// the state it reported.
+    pub fn send_command_confirmed(
+        &mut self,
+        src: u8,
+        target: u8,
+        cmd: &Command,
+    ) -> io::Result<Option<(bool, crate::status::Sample)>> {
+        self.send_command(src, target, cmd)?;
+        let mut last = None;
+        let listen = if crate::command::is_confirmable(cmd) { READ_BACK } else { SETTLE };
+        self.read_payloads_until(listen, |p| {
+            if let Some((_, s)) = crate::status::parse(p).filter(|(id, _)| *id == target) {
+                if let Some(ok) = crate::command::confirmed_by(cmd, s) {
+                    last = Some((ok, s));
+                    if ok {
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(last)
+    }
+
+    /// High-level one-shot: open a `RemoteControl` session to `target`, send
+    /// `cmd`, read the state back, then close the session.
+    ///
+    /// Without `src_override` it listens for 3 s and takes a source address that
+    /// nothing uses. It does not announce a claim, since devices open no session
+    /// after one (see `docs/TECHNICAL.md`); `_mac` is no longer used.
     pub fn control(
         &mut self,
         target: u8,
         cmd: Command,
-        mac: [u8; 6],
+        _mac: [u8; 6],
         src_override: Option<u8>,
     ) -> io::Result<ControlOutcome> {
         let sess = session::REMOTE_CONTROL;
         let src = match src_override {
             Some(s) => s,
-            None => self.claim_address(mac, None)?,
+            None => {
+                let mut s = Survey::default();
+                self.survey(&mut s, Duration::from_secs(3), false)?;
+                let mut used = s.used_addresses();
+                used.insert(target);
+                free_address(&used).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::AddrNotAvailable, "no free CAN address")
+                })?
+            }
         };
         let session_opened = self.open_session(src, target, sess)?;
-        self.send_command(src, target, &cmd)?;
-
-        // Watch briefly for any frame from the target — its status echo.
-        let mut device_responded = false;
-        self.read_frames_for(Duration::from_millis(800), |f| {
-            if f.src == target {
-                device_responded = true;
-            }
-        })?;
-
+        let state = self.send_command_confirmed(src, target, &cmd)?;
+        let device_responded = matches!(state, Some((true, _)));
         self.close_session(src, target, sess).ok();
         Ok(ControlOutcome { src, session_opened, device_responded })
     }
@@ -826,6 +1032,9 @@ impl Client {
     /// `COMMAND` carrying the movement `code`, until `dur` elapses or `stop` is
     /// set. Always finishes with a stop (`code` 0) and closes the session. The
     /// gateway also halts the motor within ~1 s of frames ceasing (dead-man).
+    ///
+    /// `code` is the relay byte of a **Type 1** H-bridge; use
+    /// [`Self::run_movement_commands`] for other movers.
     ///
     /// Returns `(hit_deadline, session_opened)`. A movement device that never
     /// opens a session almost certainly isn't at `target` — the address is wrong.
@@ -837,9 +1046,30 @@ impl Client {
         src: u8,
         stop: &std::sync::atomic::AtomicBool,
     ) -> io::Result<(bool, bool)> {
+        use crate::command::hbridge_type1;
+        let (go, halt) = (hbridge_type1(code), hbridge_type1(protocol::MOVE_STOP));
+        self.run_movement_commands(target, &go, &halt, dur, src, stop)
+    }
+
+    /// Like [`Self::run_movement_session`], but repeats `go` while moving and
+    /// ends with `halt`, so that it fits every H-bridge generation. Without a
+    /// session nothing would move, so it then returns `(false, false)` at once.
+    pub fn run_movement_commands(
+        &mut self,
+        target: u8,
+        go: &Command,
+        halt: &Command,
+        dur: Duration,
+        src: u8,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<(bool, bool)> {
         use std::sync::atomic::Ordering::Relaxed;
         let sess = session::REMOTE_CONTROL;
-        let session_opened = self.open_session(src, target, sess)?;
+        if !self.open_session(src, target, sess)? {
+            // Only the acknowledgement may have been lost.
+            self.close_session(src, target, sess).ok();
+            return Ok((false, false));
+        }
         // Unlock hazardous-mover gating before commanding the relay.
         self.disable_in_motion_lockout(src)?;
         let mut last_disarm = std::time::Instant::now();
@@ -857,15 +1087,15 @@ impl Client {
                 last_disarm = std::time::Instant::now();
             }
             self.session_heartbeat(src, target, sess)?;
-            self.send_command(src, target, &(0x00, vec![code]))?;
+            self.send_command(src, target, go)?;
             let until = (std::time::Instant::now() + tick).min(deadline);
             while std::time::Instant::now() < until && !stop.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(40));
             }
         }
         // Stop, then end the session.
-        self.send_command(src, target, &(0x00, vec![protocol::MOVE_STOP]))?;
+        self.send_command(src, target, halt)?;
         self.close_session(src, target, sess).ok();
-        Ok((hit_deadline, session_opened))
+        Ok((hit_deadline, true))
     }
 }

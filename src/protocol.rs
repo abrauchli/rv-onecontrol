@@ -1,51 +1,11 @@
-//! IDS-CAN application-layer messages (device commands).
+//! Constants and wire builders derived from the reference captures.
 //!
-//! The device on/off command, decoded from the capture and cross-checked
-//! against the decompiled app, is a 6-byte payload that the COBS transport
-//! ([`crate::cobs`]) frames onto the wire:
-//!
-//! ```text
-//! 01 80 d6 <device-id> 00 <state>
-//! │  │  │  │           │  └ 0x83 = ON, 0x80 = OFF  (low bit = on/off)
-//! │  │  │  │           └ constant
-//! │  │  │  └ device id (circuit id from the gateway's device table)
-//! │  │  └ DeviceTableId — identifies the loaded device table (see below)
-//! │  └ constant flag
-//! └ message class
-//! ```
-//!
-//! `crate::cobs::encode` then appends a CRC-8 and COBS-frames it, reproducing
-//! the captured wire bytes exactly (see `tests/protocol.rs`).
-//!
-//! ## General command layout
-//!
-//! A second capture (leveler + RGB session) generalized the frame. Every
-//! command is:
-//!
-//! ```text
-//! <vlen> <flag> <bus> <device-id> 0x00 <value…>
-//! │      │      │     │           │    └ vlen value bytes (state / color / …)
-//! │      │      │     │           └ constant separator
-//! │      │      │     └ device id (circuit id)
-//! │      │      └ session **bus id** (byte 3) — see below
-//! │      └ flag: 0x80 (reference) / 0x81 (leveler+RGB session)
-//! └ number of value bytes that follow the separator
-//! ```
-//!
-//! - on/off: one value byte → `vlen=01`, value `0x83`(on)/`0x80`(off).
-//! - RGB:    eight value bytes → `vlen=08`, `<mode> <r> <g> <b> <trailing4>`.
-//!
-//! ## The bus id (byte 3) varies per session
-//!
-//! Byte 3 (the old "DeviceTableId") was `0xd6` in the first capture and `0x2a`
-//! in the second — it is reassigned each session. Crucially, the gateway
-//! **broadcasts device status in this same command format**, so a client can
-//! learn the current value by watching the stream: any received frame whose
-//! flag byte is `0x80`/`0x81` carries the live bus id in byte 3. See
-//! [`crate::client::Client::discover_bus_id`].
-//!
-//! Everything here is capture-specific until confirmed live on your coach.
-//! See the crate README and `docs/APP-INTERNALS.md`.
+//! The model behind the builders here (`<len> <flag> <bus> <device> 00 <value>`,
+//! a "session bus id", a "device table id") was a misreading of what is really a
+//! single IDS-CAN frame: "flag" and "bus" are the message type and our own
+//! source address. The bytes match the captures, but devices ignore a command
+//! sent without a session. Use [`crate::session`] and [`crate::command`]; see
+//! `docs/PROTOCOL.md` for the corrected layout.
 
 use crate::cobs;
 
@@ -58,9 +18,8 @@ pub const COMMAND_PREFIX: [u8; 2] = [0x01, 0x80];
 pub const FLAG_LEGACY: u8 = 0x80;
 pub const FLAG: u8 = 0x81;
 
-/// Session **bus id** (byte 3). Reassigned each session (see module docs);
-/// discover the live value with [`crate::client::Client::discover_bus_id`].
-/// `0xd6` was the value in the reference capture and is the fallback default.
+/// Byte 3 of the reference capture's commands: the message type and the low bits
+/// of the app's source address, `0x35`.
 pub const DEFAULT_DEVICE_TABLE_ID: u8 = 0xD6;
 
 /// RGB light mode byte (first value byte of an RGB command / telemetry).
@@ -120,7 +79,9 @@ pub fn device_by_name(name: &str) -> Option<Vec<Device>> {
     }
 }
 
-fn parse_id(s: &str) -> Option<u8> {
+/// Parse a device id or CAN address: `0xNN` or decimal.
+pub fn parse_id(s: &str) -> Option<u8> {
+    let s = s.trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u8::from_str_radix(hex, 16).ok()
     } else {
@@ -209,16 +170,15 @@ pub fn set_rainbow_wire(bus: u8, device: u8) -> Vec<u8> {
 //   keepalive  02 81 28 <dev> 44 00 04      (repeated each tick with "move")
 //   end        02 81 28 <dev> 45 00 04
 //
-// The movement code is the app's RvLinkMovementCommand enum, also seen on the
-// leveler: Stop=0, Forward=2, Reverse=3, HomeReset=4, AutoForward=5. Awning
-// retract used HomeReset (0x04) — verified. Extend was **not** captured.
+// What looks like a transaction here is the session handshake, see
+// [`crate::session`]; the code is the relay byte below.
 
 /// Movement data byte for a **Type1 H-bridge** mover (awning/slide/jack): the
 /// value is a relay-energize bitfield in `data[0]` of a `COMMAND` (opcode 0),
 /// per the recovered `LogicalDeviceRelayHBridgeMomentaryCommandType1` (assembly
 /// 177): `Relay1=0x01`, `Relay2=0x04`. For an awning, Relay1=Forward=**extend**,
 /// Relay2=Reverse=**retract**. Retract (`0x04`) matches the capture; extend
-/// (`0x01`) is from the decompile and still unconfirmed live.
+/// (`0x01`) is from the decompile and confirmed live on one coach.
 pub const MOVE_STOP: u8 = 0x00;
 pub const MOVE_OUT: u8 = 0x01; // Relay1 / Forward — extend
 pub const MOVE_IN: u8 = 0x04; // Relay2 / Reverse — verified awning retract
