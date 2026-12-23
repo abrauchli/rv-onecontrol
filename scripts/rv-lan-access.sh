@@ -140,13 +140,31 @@ router_up() {
 
 # Is the upstream router really $GW? If it isn't, a default route via $GW leads
 # nowhere, and `onlink` makes the kernel accept it without complaint. Ask
-# NetworkManager rather than the kernel, whose default route may be missing.
+# NetworkManager first, since the kernel's default route may be missing. If
+# neither knows a gateway, there is no default route to lose either, so go on.
 gateway_matches() {
-  local lease
-  lease=$(nmcli -g IP4.GATEWAY dev show "$WIFI" 2>/dev/null | head -n1)
-  [ "$lease" = "$GW" ] && return 0
-  echo "rv-lan-access: the gateway of $WIFI is '${lease:-unknown}', not GW=$GW" >&2
+  local gw
+  gw=$(nmcli -g IP4.GATEWAY dev show "$WIFI" 2>/dev/null | head -n1)
+  [ -n "$gw" ] || gw=$(ip route show default dev "$WIFI" | awk '$2 == "via" {print $3; exit}')
+  [ "$gw" = "$GW" ] && return 0
+  if [ -z "$gw" ]; then
+    echo "rv-lan-access: the gateway of $WIFI is unknown, assuming GW=$GW" >&2
+    return 0
+  fi
+  echo "rv-lan-access: the gateway of $WIFI is '$gw', not GW=$GW" >&2
   return 1
+}
+
+# The laptop's address on $WIFI.
+laptop_ip() {
+  ip -o -4 addr show dev "$WIFI" 2>/dev/null | awk '{print $4; exit}' | cut -d/ -f1
+}
+
+# Die unless the laptop half can be applied. `up` checks this before it changes
+# the coach router, which can take minutes to answer.
+check_laptop() {
+  [ -n "$(laptop_ip)" ] || die "no IPv4 address on $WIFI"
+  gateway_matches || die "laptop routes left alone; the trick only works while the upstream router is $GW"
 }
 
 # set_default <source address> [extra route flags]: replace the default route on
@@ -164,9 +182,8 @@ set_default() {
 
 laptop_up() {
   local src
-  src=$(ip -o -4 addr show dev "$WIFI" 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
-  [ -n "$src" ] || die "no IPv4 address on $WIFI"
-  gateway_matches || die "routes left alone; the trick only works while the upstream router is $GW"
+  check_laptop
+  src=$(laptop_ip)
 
   # Flush first. NetworkManager re-adds a plain (non-onlink) default on every
   # DHCP renew, and a duplicate is actively harmful: if the kernel picks the
@@ -180,7 +197,7 @@ laptop_up() {
 
 laptop_down() {
   local src
-  src=$(ip -o -4 addr show dev "$WIFI" 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
+  src=$(laptop_ip)
   say "laptop: restore normal routing"
   $SUDO ip route del "$GW/32" 2>/dev/null
   if [ -n "$src" ]; then
@@ -269,7 +286,7 @@ status() {
 }
 
 case "${1:-up}" in
-  up)             router_up; laptop_up; status ;;
+  up)             check_laptop; router_up; laptop_up; status ;;
   laptop)         laptop_up ;;
   down)           laptop_down; rcmd "ipfw delete 11999" >/dev/null 2>&1
                   say "router keeps $LAN_IP until it reboots"
