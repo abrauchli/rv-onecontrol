@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `$XDG_CONFIG_HOME/onecontrol` (or `~/.config/onecontrol`).
 pub fn config_dir() -> Option<PathBuf> {
@@ -33,22 +33,49 @@ pub fn load_names() -> Vec<(u8, String)> {
 }
 
 /// Save (or overwrite) a device's label. Returns the file path written.
+///
+/// Every other line of the file is kept, comments included. A file that exists
+/// but can't be read is an error, not an empty list.
 pub fn save_name(id: u8, label: &str) -> io::Result<PathBuf> {
     let dir = config_dir().ok_or_else(|| io::Error::other("no config dir (set HOME)"))?;
     fs::create_dir_all(&dir)?;
     let path = dir.join("names.conf");
-
-    let mut entries: Vec<(u8, String)> =
-        load_names().into_iter().filter(|(i, _)| *i != id).collect();
-    entries.push((id, label.to_string()));
-    entries.sort_by_key(|(i, _)| *i);
-
-    let mut out = String::from("# onecontrol device names — one `0xNN=Label` per line\n");
-    for (i, l) in entries {
-        out.push_str(&format!("0x{i:02x}={l}\n"));
-    }
-    fs::write(&path, out)?;
+    save_name_in(&path, id, label)?;
     Ok(path)
+}
+
+fn save_name_in(path: &Path, id: u8, label: &str) -> io::Result<()> {
+    let old = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            String::from("# onecontrol device names — one `0xNN=Label` per line\n")
+        }
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    };
+    let entry = format!("0x{id:02x}={label}");
+    let mut lines: Vec<&str> = Vec::new();
+    let mut placed = false;
+    for line in old.lines() {
+        if parse_line(line).is_none_or(|(i, _)| i != id) {
+            lines.push(line);
+        } else if !placed {
+            lines.push(&entry);
+            placed = true;
+        }
+    }
+    if !placed {
+        lines.push(&entry);
+    }
+
+    // Replace the file in one step, so that a crash can't leave half of it. Go
+    // through a symlink rather than replacing it.
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = target.with_extension("conf.tmp");
+    fs::write(&tmp, lines.join("\n") + "\n")?;
+    if let Ok(meta) = fs::metadata(&target) {
+        fs::set_permissions(&tmp, meta.permissions())?;
+    }
+    fs::rename(&tmp, &target)
 }
 
 /// Parse `0xNN=Label` / `NN=Label`; ignore blanks and `#` comments.
@@ -58,11 +85,51 @@ pub fn parse_line(line: &str) -> Option<(u8, String)> {
         return None;
     }
     let (id_s, label) = line.split_once('=')?;
-    let id_s = id_s.trim();
-    let id = if let Some(h) = id_s.strip_prefix("0x").or_else(|| id_s.strip_prefix("0X")) {
-        u8::from_str_radix(h, 16).ok()?
-    } else {
-        id_s.parse().ok()?
-    };
-    Some((id, label.trim().to_string()))
+    Some((crate::protocol::parse_id(id_s)?, label.trim().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh names file for one test.
+    fn temp_file(test: &str, content: Option<&[u8]>) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("onecontrol-{test}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("names.conf");
+        if let Some(c) = content {
+            fs::write(&path, c).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn saving_a_name_keeps_the_rest_of_the_file() {
+        let path = temp_file("keep", Some(b"# mine\n0x7c=Old\nnot an entry\n0x01=Fuel\n0x7c=Dup\n"));
+        save_name_in(&path, 0x7c, "Battery").unwrap();
+        save_name_in(&path, 0x02, "Grey").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(text, "# mine\n0x7c=Battery\nnot an entry\n0x01=Fuel\n0x02=Grey\n");
+    }
+
+    #[test]
+    fn an_unreadable_names_file_is_not_overwritten() {
+        let content = b"0x01=Caf\xe9\n0x02=Fuel\n";
+        let path = temp_file("latin1", Some(content));
+        let result = save_name_in(&path, 0x7c, "Battery");
+        let after = fs::read(&path).unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert!(result.is_err());
+        assert_eq!(after, content);
+    }
+
+    #[test]
+    fn the_first_name_creates_the_file() {
+        let path = temp_file("new", None);
+        save_name_in(&path, 0x7c, "Battery").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert!(text.starts_with('#') && text.ends_with("0x7c=Battery\n"), "{text}");
+    }
 }
