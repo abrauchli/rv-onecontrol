@@ -398,7 +398,9 @@ impl Cli {
             }
             Command::Raw { hex: h } => {
                 let payload = parse_hex(h)?;
-                self.connect()?.send_payload(&payload)?;
+                let mut c = self.connect()?;
+                c.send_payload(&payload)?;
+                c.settle()?;
                 Ok(ExitCode::SUCCESS)
             }
             Command::Probe { secs } => {
@@ -406,7 +408,7 @@ impl Cli {
                 eprintln!("listening for {secs}s (which protocol generation?)…");
                 let (gw, total, oldgen) = c.probe_generation(Duration::from_secs(*secs))?;
                 if total == 0 {
-                    eprintln!("The gateway sent nothing.\n{SINGLE_CLIENT_NOTE}");
+                    report_silence();
                     return Ok(ExitCode::FAILURE);
                 }
                 match gw {
@@ -448,8 +450,12 @@ impl Cli {
                     c.subscribe()?;
                 }
                 let dur = Duration::from_secs(*secs);
+                let mut silent = true;
                 if *raw {
-                    c.read_raw_for(dur, |b| println!("{}", hex(b)))?;
+                    c.read_raw_for(dur, |b| {
+                        silent = false;
+                        println!("{}", hex(b));
+                    })?;
                 } else if *commands {
                     // Only control traffic. Operate a device from the coach's
                     // switch while this runs; its COMMAND frames name its address
@@ -458,7 +464,9 @@ impl Cli {
                     // broadcast address (0). Filter on that — it doesn't depend
                     // on recognizing every message-type byte.
                     let mut targets: BTreeMap<u8, u32> = BTreeMap::new();
-                    let end = c.read_frames_for(dur, |f| {
+                    let end = c.read_payloads_for(dur, |p| {
+                        silent = false;
+                        let Some(f) = session::parse_frame(p) else { return };
                         if f.target != session::ADDRESS_BROADCAST {
                             *targets.entry(f.target).or_default() += 1;
                             println!(
@@ -480,7 +488,9 @@ impl Cli {
                     // Decode each frame and tally the source addresses seen —
                     // those are the live devices on this coach right now.
                     let mut sources: BTreeMap<u8, u32> = BTreeMap::new();
-                    let end = c.read_frames_for(dur, |f| {
+                    let end = c.read_payloads_for(dur, |p| {
+                        silent = false;
+                        let Some(f) = session::parse_frame(p) else { return };
                         *sources.entry(f.src).or_default() += 1;
                         println!(
                             "0x{:02x}->0x{:02x} {:<8} op=0x{:02x} {}",
@@ -498,6 +508,10 @@ impl Cli {
                     eprintln!("to find a quiet device (awning/slide), operate it by hand while running");
                     eprintln!("`onecontrol monitor --commands` — it only shows control traffic.");
                     end?;
+                }
+                if silent {
+                    report_silence();
+                    return Ok(ExitCode::FAILURE);
                 }
                 Ok(ExitCode::SUCCESS)
             }
@@ -561,7 +575,7 @@ impl Cli {
             eprintln!("       --force: sending anyway (the command will very likely be ignored).");
         }
         if s.total == 0 && end.is_ok() {
-            eprintln!("error: the gateway sent nothing.\n{SINGLE_CLIENT_NOTE}");
+            report_silence();
             return false;
         }
         true
@@ -656,7 +670,7 @@ impl Cli {
 
         let src = self.resolve_src(&mut c, &heard, Some(dev.address))?;
         println!("{label}");
-        send_and_report(&mut c, src, dev.address, &cmd)
+        send_and_report(&mut c, src, dev.address, &cmd, heard.samples.get(&dev.address))
     }
 
     /// Move an awning in/out for `secs`, holding it with the gateway's
@@ -686,7 +700,7 @@ impl Cli {
         let Some(heard) = self.survey(&mut c, ENUMERATE)? else {
             return Ok(ExitCode::FAILURE);
         };
-        let Some(d) = resolve_mover(device, &heard.identified(), self.force) else {
+        let Some(d) = resolve_mover(device, &heard, self.force) else {
             return Ok(ExitCode::FAILURE);
         };
         let (go, halt) = match movement_commands(d.device_type, direction, code) {
@@ -837,9 +851,10 @@ impl Cli {
                     dev.name(),
                     if on { "ON (start)" } else { "OFF (stop)" }
                 );
-                return send_and_report(&mut c, src, dev.address, &command::generator(on));
+                let before = heard.samples.get(&dev.address);
+                return send_and_report(&mut c, src, dev.address, &command::generator(on), before);
             }
-            GeneratorAction::QuietHours { .. } => {
+            GeneratorAction::QuietHours { days, .. } => {
                 let (enabled, start_min, end_min, days_mask) = qh.unwrap();
                 eprintln!(
                     "quiet hours: {}{}{}{}",
@@ -866,7 +881,16 @@ impl Cli {
                     return Ok(ExitCode::FAILURE);
                 }
                 if !report_pids(&results) {
-                    eprintln!("error: not everything was stored; the writes after the failed one were skipped.");
+                    // The enable flag comes last, so only the days can be missing.
+                    if enabled && results.contains(&("enabled", true)) {
+                        eprintln!("warn:  quiet hours are on, but the days were not confirmed. If days were");
+                        eprintln!("       exempted before, they may still be.");
+                        if days.is_none() {
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                    } else {
+                        eprintln!("error: not everything was stored; the writes after the failed one were skipped.");
+                    }
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -1284,8 +1308,10 @@ fn matching<'a>(query: &str, devices: &'a [DeviceInfo]) -> Vec<&'a DeviceInfo> {
 }
 
 /// Like [`resolve_one`], for `awning`: only movers are candidates, so that a name
-/// like "side" can't pick "Side Awning Light". With `force`, any device is.
-fn resolve_mover(query: &str, devices: &[DeviceInfo], force: bool) -> Option<DeviceInfo> {
+/// like "side" can't pick "Side Awning Light". With `force`, any device is. An
+/// address that wasn't heard is taken for a mover, as an idle one may be silent.
+fn resolve_mover(query: &str, heard: &Survey, force: bool) -> Option<DeviceInfo> {
+    let devices = &heard.identified();
     let not_a_mover = |d: &DeviceInfo| {
         eprintln!("0x{:02x} '{}' is a {}, not a mover.", d.address, d.name(), type_name(d));
     };
@@ -1301,7 +1327,13 @@ fn resolve_mover(query: &str, devices: &[DeviceInfo], force: bool) -> Option<Dev
     }
     let candidates = if parse_id(query).is_some() { devices } else { &movers };
     let d = resolve_one(query, candidates)?;
-    if d.device_type.is_none() {
+    if d.device_type.is_none() && heard.devices.contains_key(&d.address) {
+        eprintln!("warn:  0x{:02x} was heard, but did not identify itself.", d.address);
+        if !force {
+            eprintln!("It may not be a mover: try again, or send anyway with --force.");
+            return None;
+        }
+    } else if d.device_type.is_none() {
         eprintln!("warn:  0x{:02x} was not heard, so its type is unknown. Assuming a mover.", d.address);
     } else if d.kind() != Kind::Movement {
         not_a_mover(&d);
@@ -1462,37 +1494,51 @@ fn warn_newer_generation(info: &[u8]) {
 
 /// Send one command in a RemoteControl session of its own and report whether the
 /// device's own status confirms it. An acknowledged session alone doesn't: a
-/// wrong command shape is accepted and ignored.
+/// wrong command shape is accepted and ignored. A missing acknowledgement proves
+/// nothing either, as it may have been lost; then the status has to change from
+/// what it was `before`.
 fn send_and_report(
     c: &mut Client,
     src: u8,
     target: u8,
     cmd: &command::Command,
+    before: Option<&Sample>,
 ) -> io::Result<ExitCode> {
     let sess = session::REMOTE_CONTROL;
-    if !c.open_session(src, target, sess)? {
-        // Sent anyway, in case only the acknowledgement was lost.
-        c.send_command_confirmed(src, target, cmd)?;
-        c.close_session(src, target, sess).ok();
-        eprintln!("error: no session ack from 0x{target:02x}, and devices ignore a command without a");
-        eprintln!("       session. Check the device with `onecontrol devices`, or try another --src.");
-        return Ok(ExitCode::FAILURE);
+    let opened = c.open_session(src, target, sess)?;
+    if opened {
+        eprintln!("ok:    session open (0x{target:02x})");
+    } else {
+        eprintln!("warn:  no session ack from 0x{target:02x}. Sending anyway, in case only the ack was lost.");
     }
-    eprintln!("ok:    session open (0x{target:02x})");
     let state = c.send_command_confirmed(src, target, cmd)?;
     c.close_session(src, target, sess).ok();
+    let differed = before.and_then(|&s| command::confirmed_by(cmd, s)) == Some(false);
     match state {
-        Some((true, s)) => eprintln!("ok:    confirmed, 0x{target:02x} reports {}", describe(s)),
+        Some((true, s)) if opened || differed => {
+            eprintln!("ok:    confirmed, 0x{target:02x} reports {}", describe(s));
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some((true, s)) => {
+            eprintln!("error: 0x{target:02x} reports {}, but nothing shows that this command did it.", describe(s));
+        }
         Some((false, s)) => {
             eprintln!("error: 0x{target:02x} still reports {} — the command had no effect.", describe(s));
-            return Ok(ExitCode::FAILURE);
         }
-        None => {
+        None if opened => {
             eprintln!("note:  sent, but its effect can't be read back from this device. Check it by eye");
             eprintln!("       or with `onecontrol status`.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        None => {
+            eprintln!("error: devices ignore a command without a session, but if only the ack was lost, it");
+            eprintln!("       may have worked. Check 0x{target:02x} by eye.");
         }
     }
-    Ok(ExitCode::SUCCESS)
+    if !opened {
+        eprintln!("       See `onecontrol devices` for its address, or try another --src.");
+    }
+    Ok(ExitCode::FAILURE)
 }
 
 /// A reported state in words. A light's bytes are a color or a level, depending on
@@ -1504,6 +1550,11 @@ fn describe(s: Sample) -> String {
         Sample::Light { v, .. } => format!("ON ({})", hex(&v)),
         Sample::Volts(v) => format!("{v:.1} V"),
     }
+}
+
+/// Report that the gateway sent nothing, and the likely cause.
+fn report_silence() {
+    eprintln!("error: the gateway sent nothing.\n{SINGLE_CLIENT_NOTE}");
 }
 
 /// Print the outcome of PID writes; returns whether all were confirmed.
@@ -1759,14 +1810,19 @@ mod tests {
 
     #[test]
     fn awning_picks_movers_only() {
-        let bus = [device(1, 6, 140), device(2, 3, 49), device(3, 6, 138)];
-        assert_eq!(bus[0].name(), "Side Awning");
+        let mut bus = Survey::default();
+        for d in [device(1, 6, 140), device(2, 3, 49), device(3, 6, 138), DeviceInfo::for_address(4)] {
+            bus.devices.insert(d.address, d);
+        }
+        assert_eq!(bus.devices[&1].name(), "Side Awning");
         let find = |q, force| resolve_mover(q, &bus, force).map(|d| d.address);
         assert_eq!(find("side", false), Some(1));
         assert_eq!(find("patio awning", false), Some(3));
         assert_eq!(find("awning light", false), None);
         assert_eq!(find("awning light", true), Some(2));
         assert_eq!(find("0x02", false), None);
+        assert_eq!(find("0x04", false), None); // heard, but of unknown type
+        assert_eq!(find("0x04", true), Some(4));
         assert_eq!(find("0x09", false), Some(9)); // not heard: maybe idle
         assert_eq!(find("nope", false), None);
     }

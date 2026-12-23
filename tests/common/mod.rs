@@ -39,12 +39,16 @@ pub struct Bus {
     pub nodes: Vec<Node>,
     /// Answer the seed/key handshake.
     pub sessions: bool,
+    /// Open sessions, but lose the acknowledgement on the way.
+    pub lose_acks: bool,
     /// Devices act on commands (their status follows).
     pub obey: bool,
     /// PIDs whose writes are never read back.
     pub dead_pids: Vec<u16>,
     /// Hang up after this long.
     pub hang_up_after: Option<Duration>,
+    /// Wait this long before each read.
+    pub read_delay: Duration,
     /// Extra raw payloads to push once, right after connect.
     pub greeting: Vec<Vec<u8>>,
 }
@@ -54,9 +58,11 @@ impl Bus {
         Bus {
             nodes,
             sessions: true,
+            lose_acks: false,
             obey: true,
             dead_pids: Vec::new(),
             hang_up_after: None,
+            read_delay: Duration::ZERO,
             greeting: Vec::new(),
         }
     }
@@ -134,6 +140,7 @@ fn serve(mut s: TcpStream, mut bus: Bus, log: &Mutex<Vec<RxFrame>>) {
                 }
             }
         }
+        std::thread::sleep(bus.read_delay);
         let n = match s.read(&mut buf) {
             Ok(0) => return,
             Ok(n) => n,
@@ -181,7 +188,7 @@ fn answer(s: &mut TcpStream, bus: &mut Bus, f: &RxFrame) -> std::io::Result<()> 
             d.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
             respond(session::SESSION_REQUEST_SEED, &d)?;
         }
-        (session::MSG_REQUEST, session::SESSION_TRANSMIT_KEY) if bus.sessions => {
+        (session::MSG_REQUEST, session::SESSION_TRANSMIT_KEY) if bus.sessions && !bus.lose_acks => {
             respond(session::SESSION_TRANSMIT_KEY, &f.data[..2])?;
         }
         (session::MSG_REQUEST, session::REQUEST_PID_READ_WRITE) => {

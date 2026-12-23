@@ -49,6 +49,19 @@ fn a_movement_without_a_session_returns_at_once() {
 }
 
 #[test]
+fn a_movement_ends_with_a_stop_that_arrives() {
+    let mut bus = Bus::new(vec![node(0x40, 6, 138, &[])]);
+    bus.read_delay = Duration::from_millis(20);
+    let gw = FakeGateway::start(bus);
+    let mut c = Client::connect(&gw.addr).unwrap();
+    let stop = AtomicBool::new(false);
+    let r = c.run_movement_session(0x40, 4, Duration::from_millis(600), 0x20, &stop);
+    assert_eq!(r.unwrap(), (true, true));
+    drop(c);
+    assert_eq!(gw.commands().last(), Some(&(0x40, 0, vec![0])));
+}
+
+#[test]
 fn a_survey_knows_the_addresses_of_unidentified_nodes() {
     let mut quiet = node(0xb0, 3, 5, &[0]);
     quiet.anonymous = true;

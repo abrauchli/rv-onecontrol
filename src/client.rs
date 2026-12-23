@@ -30,8 +30,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_BACK: Duration = Duration::from_millis(2500);
 
 /// How long to keep the session and the connection after a command that can't be
-/// read back. Hanging up at once could cost the command: closing a socket with
-/// unread data resets the connection.
+/// read back. See [`Client::settle`].
 const SETTLE: Duration = Duration::from_millis(800);
 
 pub struct Client {
@@ -206,6 +205,13 @@ impl Client {
     /// Send a raw IDS-CAN payload (without CRC/framing — this adds both).
     pub fn send_payload(&mut self, payload: &[u8]) -> io::Result<()> {
         self.send_wire(&cobs::encode(payload))
+    }
+
+    /// Keep reading for 0.8 s. Do this before dropping the client if nothing was
+    /// read since the last frame was sent: closing a socket with unread data
+    /// resets the connection, and the gateway may lose that frame.
+    pub fn settle(&mut self) -> io::Result<()> {
+        self.read_payloads_for(SETTLE, |_| {})
     }
 
     /// Send the app's connect/subscribe handshake (see
@@ -875,7 +881,9 @@ impl Client {
     /// The enable flag is written last when enabling and first when disabling,
     /// and the first unconfirmed write ends the batch, so quiet hours are never
     /// enabled with a window that wasn't stored. Writes not attempted are absent
-    /// from the result.
+    /// from the result. An unconfirmed mask of 0 (no exceptions) doesn't end the
+    /// batch: quiet hours that an older mask may still suspend on some days are
+    /// better than none.
     pub fn set_quiet_hours(
         &mut self,
         src: u8,
@@ -908,7 +916,7 @@ impl Client {
             self.session_heartbeat(src, target, sess)?;
             let ok = self.pid_write(src, target, pid, value)?;
             results.push((label, ok));
-            if !ok {
+            if !ok && (pid, value) != (447, 0) {
                 break;
             }
         }
@@ -1096,6 +1104,7 @@ impl Client {
         // Stop, then end the session.
         self.send_command(src, target, halt)?;
         self.close_session(src, target, sess).ok();
+        self.settle().ok();
         Ok((hit_deadline, true))
     }
 }
