@@ -68,8 +68,12 @@ fn save_name_in(path: &Path, id: u8, label: &str) -> io::Result<()> {
     }
 
     // Replace the file in one step, so that a crash can't leave half of it. Go
-    // through a symlink rather than replacing it.
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // through a symlink rather than replacing it, also if its target doesn't
+    // exist yet. (The links form no loop, or the read above had failed.)
+    let mut target = path.to_path_buf();
+    while let Ok(link) = fs::read_link(&target) {
+        target = target.with_file_name("").join(link);
+    }
     let tmp = target.with_extension("conf.tmp");
     fs::write(&tmp, lines.join("\n") + "\n")?;
     if let Ok(meta) = fs::metadata(&target) {
@@ -122,6 +126,22 @@ mod tests {
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
         assert!(result.is_err());
         assert_eq!(after, content);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_kept_even_if_its_target_does_not_exist_yet() {
+        let path = temp_file("link", None);
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir.join("dot")).unwrap();
+        std::os::unix::fs::symlink("dot/names.conf", &path).unwrap();
+        save_name_in(&path, 0x01, "Fuel").unwrap(); // creates the target
+        save_name_in(&path, 0x02, "Grey").unwrap(); // replaces it
+        let is_link = path.is_symlink();
+        let text = fs::read_to_string(dir.join("dot/names.conf"));
+        fs::remove_dir_all(dir).unwrap();
+        assert!(is_link);
+        assert!(text.unwrap().ends_with("0x01=Fuel\n0x02=Grey\n"));
     }
 
     #[test]
